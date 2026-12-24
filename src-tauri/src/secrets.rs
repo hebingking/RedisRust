@@ -15,7 +15,7 @@ use keyring::{Entry, Error};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-const SERVICE: &str = "com.redis-manager.app";
+const SERVICE: &str = "local.redisrust.desktop";
 const MAX_SECRET_BYTES: usize = 1024;
 /// Windows limits a credential blob to 2560 bytes, stored as UTF-16 (secret + binding envelope).
 const MAX_STORED_UTF16: usize = 1280;

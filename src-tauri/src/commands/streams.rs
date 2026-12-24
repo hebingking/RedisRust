@@ -28,7 +28,7 @@ pub struct StreamGroup {
     pub lag: Option<u64>,
 }
 
-#[derive(Serialize, Debug)]
+#[derive(Serialize, Debug, Clone)]
 pub struct StreamData {
     pub length: u64,
     pub first_id: Option<String>,

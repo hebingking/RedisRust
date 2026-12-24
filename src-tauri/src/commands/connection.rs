@@ -97,7 +97,9 @@ pub async fn connect_redis(
     // keychain, and only for the server they were saved for.
     let options = options.unwrap_or_default();
     let target = SecretTarget { url: url.clone(), username: username.clone(), options: options.clone() };
-    let saved = saved_secrets(&target, Some(&id), password.is_none() && use_saved_password.unwrap_or(false), [password, None, None]).await?;
+    // 表单里输入了密码就直接使用；只有未输入且勾选了“使用已保存密码”时才读取钥匙串。
+    let use_secret = password.is_some() || use_saved_password.unwrap_or(false);
+    let saved = saved_secrets(&target, Some(&id), use_secret, [password, None, None]).await?;
     let mode = state
         .connect_with_options(&id, &name, &url, Auth::new(username, saved.password), options, saved.extra)
         .await?;
@@ -248,6 +250,13 @@ pub async fn set_read_only(state: State<'_, RedisState>, id: String, read_only: 
 #[tauri::command]
 pub async fn select_db(state: State<'_, RedisState>, id: String, db: i64) -> Result<(), String> {
     state.select_db(&id, db).await
+}
+
+/// 旧版队列面板兼容入口：把实例的“旧版活动连接”切到指定 DB，但不改变作用域化标签页
+/// 使用的连接代次（新工作区每个 DB 标签页都有独立的专用连接）。
+#[tauri::command]
+pub async fn set_legacy_context(state: State<'_, RedisState>, id: String, db: i64) -> Result<(), String> {
+    state.set_legacy_context(&id, db).await
 }
 
 #[derive(Serialize)]

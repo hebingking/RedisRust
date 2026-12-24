@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Redis Manager",
+  "productName": "RedisRust",
   "version": "0.3.0",
-  "identifier": "com.redis-manager.app",
+  "identifier": "local.redisrust.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
@@ -12,9 +12,9 @@
   "app": {
     "windows": [
       {
-        "title": "Redis Manager",
-        "width": 1200,
-        "height": 800,
+        "title": "RedisRust",
+        "width": 1280,
+        "height": 820,
         "minWidth": 900,
         "minHeight": 600,
         "decorations": true
@@ -24,10 +24,11 @@
       "csp": {
         "default-src": "'self'",
         "script-src": "'self'",
-        "style-src": "'self' 'unsafe-inline' https://fonts.googleapis.com",
-        "font-src": "'self' https://fonts.gstatic.com",
+        "style-src": "'self' 'unsafe-inline'",
+        "font-src": "'self'",
         "img-src": "'self' data:",
         "connect-src": "ipc: http://ipc.localhost",
+        "worker-src": "'self' blob:",
         "object-src": "'none'",
         "base-uri": "'none'",
         "form-action": "'none'",
@@ -39,7 +40,7 @@
   "bundle": {
     "active": true,
     "targets": "all",
-    "createUpdaterArtifacts": true,
+    "createUpdaterArtifacts": false,
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -47,16 +48,5 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ]
-  },
-  "plugins": {
-    "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDZFNTZGQjhEMjc1Q0I1OTUKUldTVnRWd25qZnRXYmtRYXdkbS80K1JoOVZYWGFMdXJvZTZ2OWpOUkZjcGxpQ21sQWxFMVQyU2IK",
-      "endpoints": [
-        "https://github.com/minhduc2001/redis-manager/releases/latest/download/latest.json"
-      ],
-      "windows": {
-        "installMode": "passive"
-      }
-    }
   }
 }

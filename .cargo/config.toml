@@ -1,0 +1,7 @@
+# 本机直连 crates.io 下载缓慢，项目内使用 rsproxy.cn 稀疏镜像。
+# 仅作用于本目录下的构建，不改动用户全局 Cargo 配置。
+[source.crates-io]
+replace-with = "rsproxy-sparse"
+
+[source.rsproxy-sparse]
+registry = "sparse+https://rsproxy.cn/index/"

@@ -537,7 +537,7 @@
       <div class="brand">
         <img src="/favicon.png" alt="" class="logo" />
         <div>
-          <div class="brand-name">Redis Manager</div>
+          <div class="brand-name">RedisRust</div>
           <div class="brand-sub">Saved connections</div>
         </div>
       </div>

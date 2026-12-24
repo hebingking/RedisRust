@@ -14,12 +14,13 @@ import type {
 } from '$lib/types';
 import { notifyError, notifySuccess, errorText } from './toast';
 
-const LS_CONNECTIONS = 'redis-manager-connections';
-const LS_ACTIVE_IDS = 'redis-manager-active-ids';
-const LS_LAST_ACTIVE = 'redis-manager-last-active';
-const LS_LEGACY_ACTIVE_NAMES = 'redis-manager-active-names';
+// RedisRust 使用独立存储前缀，不读取原应用 redis-manager-* 的历史数据。
+const LS_CONNECTIONS = 'redisrust-connections';
+const LS_ACTIVE_IDS = 'redisrust-active-ids';
+const LS_LAST_ACTIVE = 'redisrust-last-active';
+const LS_LEGACY_ACTIVE_NAMES = 'redisrust-active-names';
 /** Set once the keychain secrets of older versions are bound to their servers. */
-const LS_SECRETS_BOUND = 'redis-manager-secrets-bound';
+const LS_SECRETS_BOUND = 'redisrust-secrets-bound';
 
 const WEB_MODE_MSG =
   "Ứng dụng đang chạy trên trình duyệt (không có Rust backend). Hãy khởi động bằng 'npm run dev:app'.";
@@ -365,6 +366,33 @@ async function openBackend(conn: SavedConnection) {
     useSavedPassword: !!conn.hasPassword,
     options: connectOptions(conn),
   });
+}
+
+/** RedisRust：只打开后端连接（不做旧版激活与自动加载），供作用域化工作区使用。 */
+export async function openSavedBackend(conn: SavedConnection): Promise<void> {
+  if (!isTauriEnvironment()) throw new Error(WEB_MODE_MSG);
+  const tabs = get(connectionTabs);
+  if (tabs.some((t) => t.id === conn.id)) {
+    await refreshConnectionTabs();
+    return;
+  }
+  setConnecting(conn.id, true);
+  try {
+    await openBackend(conn);
+    saveConnection({ ...conn, lastUsedAt: Date.now() });
+    await refreshConnectionTabs();
+  } finally {
+    setConnecting(conn.id, false);
+  }
+}
+
+/** RedisRust：断开后端连接并刷新连接列表。 */
+export async function closeConnectionBackend(id: string): Promise<void> {
+  try {
+    await tauriInvoke('disconnect_redis', { id });
+  } finally {
+    await refreshConnectionTabs();
+  }
 }
 
 /** Connects a saved connection (or switches to it when already open). Throws on failure. */

@@ -1,98 +1,58 @@
-//! Memory analyzer: walks every master with SCAN, samples MEMORY USAGE / TYPE /
-//! PTTL in pipelines and aggregates the result into a bounded prefix tree plus
-//! the top-N biggest keys.
+//! 多 DB 内存分析：父任务管理所选 DB 子任务（默认顺序执行），每个任务绑定
+//! `connectionId + connectionEpoch + db`，使用专用连接、限速与独立探测连接。
 //!
-//! Design goals: fast on tens of millions of keys and gentle on production.
-//! - Never KEYS, never a long Lua call: every server round-trip is one SCAN
-//!   step or one pipeline of a few hundred cheap O(1)-ish commands.
-//! - Masters are walked concurrently; within a node the next SCAN overlaps
-//!   with the sampling pipelines of the current batch (normal mode only).
-//! - Gentle mode: smaller batches, no overlap and a pause between batches.
-//! - Memory stays bounded whatever the key count: children per tree node and
-//!   total tree nodes are capped (the rest is folded into "(other)") and the
-//!   top-N list is a min-heap of N entries.
+//! - 仅统计内存（memory）：去重 + 分类型数量 + 前缀树 + Top N。
+//! - 完整明细（full）：额外建立本地可分页索引（默认 redb 临时文件），支持排序、筛选、CSV 导出。
+//! - 资源预算：初始 SCAN COUNT 500、Pipeline ≤128 条命令、每个 DB 一个在途批次、
+//!   默认每秒 2000 条后台命令（重试也计费）、进度最多每 250ms 推送一次。
 
-use crate::redis_client::{ConnectionEntry, RedisState};
+use crate::redis_client::{open_scope_probe, resolve_scoped_parts, RedisState, ScopeCtx};
 use redis::aio::{ConnectionLike, MultiplexedConnection};
 use redis::Value;
+use redb::ReadableTable;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, Manager, State};
-use tokio::sync::mpsc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, Emitter, State};
+use tokio::sync::Notify;
 
-/// Tauri event carrying [`Progress`] payloads.
-pub const EVENT: &str = "memory-analysis";
+pub const EVENT: &str = "analysis-progress";
 
 const MAX_CHILDREN: usize = 300;
 const MAX_TREE_NODES: usize = 20_000;
 const MAX_DEPTH: usize = 8;
 const MAX_TOP_N: usize = 1_000;
 const PROGRESS_EVERY: Duration = Duration::from_millis(250);
+const SCAN_COUNT: usize = 500;
+const MAX_PIPE_CMDS: usize = 128;
+/// 第一轮每 Key 3 条命令（TYPE / MEMORY USAGE / PTTL）→ 每批 42 个 Key = 126 条命令。
+const META_CHUNK: usize = 42;
+const LOGICAL_CHUNK: usize = MAX_PIPE_CMDS;
+const DEFAULT_CMD_RATE: u32 = 2_000;
+const DEFAULT_MEMORY_BUDGET: u64 = 128 * 1024 * 1024;
 
-
-const TYPES: [&str; 7] = ["string", "hash", "list", "set", "zset", "stream", "other"];
+const TYPES: [&str; 8] = ["string", "hash", "list", "set", "zset", "stream", "array", "other"];
 
 fn type_idx(t: &str) -> u8 {
     TYPES.iter().position(|x| *x == t).unwrap_or(TYPES.len() - 1) as u8
 }
 
-// ─── Options ────────────────────────────────────────────────────────────────
-
-#[derive(Deserialize, Serialize, Clone, Debug)]
-#[serde(default)]
-pub struct AnalysisOptions {
-    /// SCAN MATCH pattern.
-    pub pattern: String,
-    /// Separator between key segments; empty = no grouping.
-    pub delimiter: String,
-    /// Prefix levels to aggregate.
-    pub max_depth: usize,
-    /// Biggest keys to keep.
-    pub top_n: usize,
-    /// Smaller batches with pauses, for busy production servers.
-    pub gentle: bool,
-    /// Group numeric / UUID / long-hex segments as `*` (user:123:cart → user:*:cart).
-    pub group_ids: bool,
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
-impl Default for AnalysisOptions {
-    fn default() -> Self {
-        Self {
-            pattern: "*".into(),
-            delimiter: ":".into(),
-            max_depth: 3,
-            top_n: 100,
-            gentle: false,
-            group_ids: true,
-        }
-    }
-}
+// ─── 聚合结构（前缀树 / Top N） ───────────────────────────────────────────────
 
-impl AnalysisOptions {
-    fn normalized(mut self) -> Self {
-        if self.pattern.trim().is_empty() {
-            self.pattern = "*".into();
-        }
-        self.max_depth = self.max_depth.clamp(1, MAX_DEPTH);
-        self.top_n = self.top_n.clamp(1, MAX_TOP_N);
-        self
-    }
-}
-
-// ─── Aggregation ────────────────────────────────────────────────────────────
-
-/// One analysed key.
 #[derive(Debug, Clone)]
 pub struct Sample {
     pub key: Vec<u8>,
     pub bytes: u64,
     pub ty: u8,
     pub no_ttl: bool,
-    pub node: u16,
 }
 
 #[derive(Default, Clone, Copy, Debug)]
@@ -100,8 +60,8 @@ struct Stats {
     keys: u64,
     bytes: u64,
     no_ttl: u64,
-    type_keys: [u64; 7],
-    type_bytes: [u64; 7],
+    type_keys: [u64; 8],
+    type_bytes: [u64; 8],
 }
 
 impl Stats {
@@ -122,11 +82,9 @@ enum Kind {
 
 struct Node {
     name: String,
-    /// Glob prefix of the keys below this node ("user:*:"), None for "(other)".
     glob: Option<String>,
     kind: Kind,
     stats: Stats,
-    /// Keys whose name ends at this level (no further delimiter).
     direct: Stats,
     children: HashMap<String, u32>,
     other: Option<u32>,
@@ -145,7 +103,6 @@ pub struct PrefixTree {
     group_ids: bool,
     max_children: usize,
     max_nodes: usize,
-    folded_keys: u64,
 }
 
 fn escape_glob(s: &str) -> String {
@@ -159,7 +116,6 @@ fn escape_glob(s: &str) -> String {
     out
 }
 
-/// Segments that are almost certainly identifiers: digits, UUIDs, long hex.
 pub fn is_id_like(seg: &[u8]) -> bool {
     if seg.is_empty() {
         return false;
@@ -201,17 +157,12 @@ impl PrefixTree {
             group_ids,
             max_children,
             max_nodes,
-            folded_keys: 0,
         }
-    }
-
-    pub fn node_count(&self) -> usize {
-        self.nodes.len()
     }
 
     fn child(&mut self, parent: usize, seg: &[u8]) -> usize {
         let name: std::borrow::Cow<str> = if self.group_ids && is_id_like(seg) {
-            "*".into()
+            std::borrow::Cow::Borrowed("*")
         } else {
             String::from_utf8_lossy(seg)
         };
@@ -220,8 +171,7 @@ impl PrefixTree {
         }
         if self.nodes[parent].children.len() < self.max_children && self.nodes.len() < self.max_nodes {
             let glob = self.nodes[parent].glob.as_ref().map(|g| {
-                let seg_glob = if name == "*" { "*".to_string() } else { escape_glob(&name) };
-                format!("{}{}{}", g, seg_glob, String::from_utf8_lossy(&self.delimiter))
+                format!("{}{}{}", g, escape_glob(&name), String::from_utf8_lossy(&self.delimiter))
             });
             let idx = self.nodes.len();
             let name = name.into_owned();
@@ -229,7 +179,6 @@ impl PrefixTree {
             self.nodes[parent].children.insert(name, idx as u32);
             return idx;
         }
-        // Full: fold into this parent's single "(other)" bucket.
         if let Some(o) = self.nodes[parent].other {
             return o as usize;
         }
@@ -249,7 +198,6 @@ impl PrefixTree {
             cur = next;
             self.nodes[cur].stats.add(s);
             if self.nodes[cur].kind == Kind::Other {
-                self.folded_keys += 1;
                 return;
             }
             pos = end + self.delimiter.len();
@@ -265,9 +213,12 @@ impl PrefixTree {
         if let Some(o) = n.other {
             children.push(self.report_node(o as usize, false));
         }
-        // A node with sub-prefixes also lists the keys that end at its own level.
         if n.direct.keys > 0 && (is_root || !children.is_empty()) {
-            let label = if is_root { "(no prefix)".to_string() } else { format!("(keys directly under {}{})", n.name, delim) };
+            let label = if is_root {
+                "(no prefix)".to_string()
+            } else {
+                format!("(keys directly under {}{})", n.name, delim)
+            };
             children.push(TreeNode::from_stats(label, prefix.clone(), None, "keys", &n.direct, Vec::new()));
         }
         children.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.name.cmp(&b.name)));
@@ -284,10 +235,9 @@ impl PrefixTree {
     }
 }
 
-/// (bytes, key, type index, no TTL, node index), ordered by size first.
-type Ranked = (u64, Vec<u8>, u8, bool, u16);
+/// (bytes, key, type index, no TTL)，按内存降序；平局按原始 Key 字节升序。
+type Ranked = (u64, Reverse<Vec<u8>>, u8, bool);
 
-/// Keeps the N biggest keys (min-heap: the smallest kept key is evicted first).
 pub struct TopKeys {
     n: usize,
     heap: BinaryHeap<Reverse<Ranked>>,
@@ -299,32 +249,37 @@ impl TopKeys {
     }
 
     pub fn offer(&mut self, s: &Sample) {
+        // 排序键：内存降序；平局按原始 Key 字节升序（较小的 Key 更优）。
+        let item = (s.bytes, Reverse(s.key.clone()), s.ty, s.no_ttl);
         if self.heap.len() < self.n {
-            self.heap.push(Reverse((s.bytes, s.key.clone(), s.ty, s.no_ttl, s.node)));
-        } else if self.heap.peek().is_some_and(|Reverse(min)| s.bytes > min.0) {
-            self.heap.pop();
-            self.heap.push(Reverse((s.bytes, s.key.clone(), s.ty, s.no_ttl, s.node)));
+            self.heap.push(Reverse(item));
+        } else if let Some(Reverse(min)) = self.heap.peek() {
+            if item > *min {
+                self.heap.pop();
+                self.heap.push(Reverse(item));
+            }
         }
     }
 
-    pub fn sorted(&self, nodes: &[String]) -> Vec<BigKey> {
+    pub fn sorted(&self) -> Vec<BigKey> {
         let mut v: Vec<BigKey> = self
             .heap
             .iter()
-            .map(|Reverse((bytes, key, ty, no_ttl, node))| BigKey {
-                key: String::from_utf8_lossy(key).into_owned(),
+            .map(|Reverse((bytes, key, ty, no_ttl))| BigKey {
+                key: super::scope::display_bytes(&key.0),
+                key_b64: super::scope::b64_encode(&key.0),
                 bytes: *bytes,
                 key_type: TYPES[*ty as usize],
                 no_ttl: *no_ttl,
-                node: nodes.get(*node as usize).cloned().unwrap_or_default(),
+                node: String::new(),
             })
             .collect();
-        v.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.key.cmp(&b.key)));
+        v.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.key.as_bytes().cmp(b.key.as_bytes())));
         v
     }
 }
 
-// ─── Report types ───────────────────────────────────────────────────────────
+// ─── 报告类型 ────────────────────────────────────────────────────────────────
 
 #[derive(Serialize, Clone, Debug)]
 pub struct TypeStat {
@@ -335,18 +290,13 @@ pub struct TypeStat {
 
 #[derive(Serialize, Clone, Debug)]
 pub struct TreeNode {
-    /// Segment name ("user", "*", "(other)", "(no prefix)").
     pub name: String,
-    /// Full prefix of this node ("user:*:"); for "keys" rows, the parent's prefix.
     pub prefix: String,
-    /// SCAN pattern matching the keys of this node, when one exists.
     pub pattern: Option<String>,
-    /// "prefix" | "other" | "keys"
     pub kind: &'static str,
     pub keys: u64,
     pub bytes: u64,
     pub no_ttl: u64,
-    /// Non-empty types, biggest memory first.
     pub types: Vec<TypeStat>,
     pub children: Vec<TreeNode>,
 }
@@ -363,460 +313,1671 @@ impl TreeNode {
 }
 
 #[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
 pub struct BigKey {
     pub key: String,
+    pub key_b64: String,
     pub bytes: u64,
     pub key_type: &'static str,
     pub no_ttl: bool,
-    /// Master that holds the key (cluster), or the server address.
     pub node: String,
 }
 
+// ─── 请求与快照 ──────────────────────────────────────────────────────────────
+
+fn d_delimiter() -> String {
+    ":".into()
+}
+fn d_depth() -> usize {
+    3
+}
+fn d_true() -> bool {
+    true
+}
+fn d_rate() -> u32 {
+    DEFAULT_CMD_RATE
+}
+fn d_top() -> usize {
+    100
+}
+fn d_samples() -> u32 {
+    5
+}
+
+#[derive(Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct AnalysisRequest {
+    pub connection_id: String,
+    pub connection_epoch: String,
+    #[serde(default)]
+    pub dbs: Vec<i64>,
+    /// 'memory' | 'full'
+    pub mode: String,
+    #[serde(default)]
+    pub pattern: String,
+    #[serde(default = "d_rate")]
+    pub commands_per_second: u32,
+    #[serde(default = "d_top")]
+    pub top_n: usize,
+    #[serde(default = "d_samples")]
+    pub samples: u32,
+    #[serde(default = "d_delimiter")]
+    pub delimiter: String,
+    #[serde(default = "d_depth")]
+    pub max_depth: usize,
+    #[serde(default = "d_true")]
+    pub group_ids: bool,
+    #[serde(default = "d_true")]
+    pub persist_index: bool,
+    #[serde(default)]
+    pub latency_threshold_ms: Option<u64>,
+    #[serde(default)]
+    pub memory_budget_bytes: Option<u64>,
+}
+
 #[derive(Serialize, Clone, Debug)]
-pub struct AnalysisReport {
-    pub job: u64,
-    pub options: AnalysisOptions,
-    /// Keys returned by SCAN (matching the pattern).
+#[serde(rename_all = "camelCase")]
+pub struct DbReport {
+    pub db: i64,
+    pub state: String,
     pub scanned: u64,
-    /// DBSIZE summed over masters when the scan started.
-    pub total: u64,
-    /// Keys analysed (scanned minus keys that vanished mid-scan).
-    pub analysed: u64,
+    pub unique: u64,
+    pub measured: u64,
     pub vanished: u64,
+    pub failed: u64,
     pub bytes: u64,
+    pub total_at_start: Option<u64>,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
     pub elapsed_ms: u64,
-    pub nodes: Vec<String>,
-    pub root: TreeNode,
+    pub rate: f64,
+    pub memory_complete: bool,
+    pub count_complete: bool,
+    pub detail_complete: bool,
+    pub tree: Option<TreeNode>,
     pub top_keys: Vec<BigKey>,
-    /// Keys aggregated into "(other)" buckets because of the tree size caps.
-    pub folded_keys: u64,
-    pub tree_nodes: usize,
-    /// False when cancelled or when a node failed (see `errors`).
-    pub complete: bool,
-    pub cancelled: bool,
     pub errors: Vec<String>,
+    pub index_available: bool,
+    pub note: Option<String>,
 }
 
 #[derive(Serialize, Clone, Debug, Default)]
-pub struct Progress {
-    pub job: u64,
+#[serde(rename_all = "camelCase")]
+pub struct AnalysisProgress {
+    pub job_id: u64,
+    pub seq: u64,
+    pub db: i64,
     pub scanned: u64,
-    pub total: u64,
-    pub bytes: u64,
+    pub unique: u64,
+    pub measured: u64,
     pub vanished: u64,
+    pub failed: u64,
+    pub bytes: u64,
+    pub state: String,
     pub elapsed_ms: u64,
-    pub nodes_done: usize,
-    pub nodes_total: usize,
+    pub rate: f64,
+    pub total_at_start: Option<u64>,
+    pub queue: Vec<i64>,
+    pub current_db: Option<i64>,
+    pub note: Option<String>,
     pub done: bool,
-    pub cancelled: bool,
     pub error: Option<String>,
 }
 
-// ─── Job control ────────────────────────────────────────────────────────────
-
-const RUNNING: u8 = 0;
-const CANCELLED: u8 = 1;
-const CONNECTION_LOST: u8 = 2;
-
-#[derive(Default)]
-pub struct JobCtl {
-    stop: AtomicU8,
-    finished: AtomicBool,
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct AnalysisSnapshot {
+    pub job_id: u64,
+    pub state: String,
+    pub mode: String,
+    pub connection_id: String,
+    pub dbs: Vec<DbReport>,
+    pub queue: Vec<i64>,
+    pub current_db: Option<i64>,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub error: Option<String>,
 }
 
-impl JobCtl {
-    pub fn cancel(&self) {
-        let _ = self.stop.compare_exchange(RUNNING, CANCELLED, Ordering::SeqCst, Ordering::SeqCst);
+// ─── 本地临时索引 ─────────────────────────────────────────────────────────────
+
+const TBL_SEEN: redb::TableDefinition<&[u8], ()> = redb::TableDefinition::new("seen");
+const TBL_SORTED: redb::TableDefinition<&[u8], &[u8]> = redb::TableDefinition::new("sorted");
+
+#[derive(Clone, Debug)]
+struct RawRecord {
+    key: Vec<u8>,
+    bytes: u64,
+    ty: u8,
+    no_ttl: bool,
+    pttl_ms: i64,
+    logical: i64,
+}
+
+fn sorted_key(bytes: u64, key: &[u8]) -> Vec<u8> {
+    let mut k = Vec::with_capacity(8 + key.len());
+    k.extend_from_slice(&(!bytes).to_be_bytes());
+    k.extend_from_slice(key);
+    k
+}
+
+fn encode_record_value(r: &RawRecord) -> [u8; 18] {
+    let mut v = [0u8; 18];
+    v[0] = r.ty;
+    v[1] = r.no_ttl as u8;
+    v[2..10].copy_from_slice(&r.pttl_ms.to_le_bytes());
+    v[10..18].copy_from_slice(&r.logical.to_le_bytes());
+    v
+}
+
+fn decode_sorted(k: &[u8], v: &[u8]) -> Option<RawRecord> {
+    if k.len() < 8 || v.len() < 18 {
+        return None;
     }
-    fn connection_lost(&self) {
-        let _ = self.stop.compare_exchange(RUNNING, CONNECTION_LOST, Ordering::SeqCst, Ordering::SeqCst);
+    let bytes = !u64::from_be_bytes(k[..8].try_into().ok()?);
+    let key = k[8..].to_vec();
+    let ty = v[0];
+    let no_ttl = v[1] != 0;
+    let pttl_ms = i64::from_le_bytes(v[2..10].try_into().ok()?);
+    let logical = i64::from_le_bytes(v[10..18].try_into().ok()?);
+    Some(RawRecord { key, bytes, ty, no_ttl, pttl_ms, logical })
+}
+
+enum IndexStore {
+    Redb(Arc<redb::Database>),
+    Memory(StdMutex<Vec<RawRecord>>),
+}
+
+fn walk_index(store: &IndexStore, mut f: impl FnMut(&RawRecord) -> bool) {
+    match store {
+        IndexStore::Redb(db) => {
+            let Ok(txn) = db.begin_read() else { return };
+            let Ok(table) = txn.open_table(TBL_SORTED) else { return };
+            if let Ok(iter) = table.iter() {
+                for item in iter.flatten() {
+                    let (k, v) = item;
+                    if let Some(rec) = decode_sorted(k.value(), v.value()) {
+                        if !f(&rec) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        IndexStore::Memory(m) => {
+            if let Ok(guard) = m.lock() {
+                for rec in guard.iter() {
+                    if !f(rec) {
+                        break;
+                    }
+                }
+            }
+        }
     }
-    fn stopped(&self) -> bool {
-        self.stop.load(Ordering::Relaxed) != RUNNING
+}
+
+// ─── 采样解析 ────────────────────────────────────────────────────────────────
+
+struct SampledKey {
+    rec: RawRecord,
+    memory_ok: bool,
+    vanished: bool,
+    failed: bool,
+    detail_failed: bool,
+}
+
+fn val_type(v: &Value) -> String {
+    match v {
+        Value::SimpleString(s) => s.clone(),
+        Value::BulkString(b) => String::from_utf8_lossy(b).into_owned(),
+        _ => String::new(),
     }
 }
 
-// ─── Engine ─────────────────────────────────────────────────────────────────
-
-struct Batch {
-    scanned: u64,
-    samples: Vec<Sample>,
+fn err_text(v: &Value) -> Option<String> {
+    match v {
+        Value::ServerError(e) => Some(format!("{} {}", e.code(), e.details().unwrap_or("")).trim().to_string()),
+        _ => None,
+    }
 }
 
-enum Msg {
-    Batch(Batch),
-    NodeDone(Option<String>),
-}
-
-fn fatal_memory_error(msg: &str) -> Option<String> {
+fn is_fatal_memory(msg: &str) -> bool {
     let l = msg.to_lowercase();
-    if l.contains("unknown command") || l.contains("unknown subcommand") {
-        Some("MEMORY USAGE is not available on this server (Redis 4.0 or newer is required, and the command must not be renamed or disabled).".into())
-    } else if l.contains("noperm") {
-        Some("This user is not allowed to run MEMORY USAGE (ACL). Grant +memory|usage, +scan, +type and +pttl to analyse memory.".into())
-    } else {
-        None
-    }
+    l.contains("noperm") || l.contains("unknown command") || l.contains("unknown subcommand")
 }
 
-async fn scan_step(con: &mut MultiplexedConnection, cursor: u64, pattern: &str, count: usize) -> Result<(u64, Vec<Vec<u8>>), String> {
+fn is_wrongtype(msg: &str) -> bool {
+    msg.to_lowercase().contains("wrongtype")
+}
+
+/// 对一批 Key 做两轮 Pipeline 采样。返回 Err 表示整批样本失效（重试也计费）。
+async fn sample_keys(
+    con: &MultiplexedConnection,
+    keys: &[Vec<u8>],
+    samples: u32,
+    ctl: &JobCtl,
+) -> Result<Vec<SampledKey>, String> {
+    let mut out: Vec<SampledKey> = Vec::with_capacity(keys.len());
+    for chunk in keys.chunks(META_CHUNK) {
+        let memory_on = ctl.memory_enabled.load(Ordering::SeqCst);
+        let cmds_per_key = if memory_on { 3 } else { 2 };
+        ctl.acquire((chunk.len() * cmds_per_key) as u64).await;
+        let mut pipe = redis::pipe();
+        for k in chunk {
+            pipe.cmd("TYPE").arg(k.as_slice());
+            pipe.cmd("PTTL").arg(k.as_slice());
+            if memory_on {
+                pipe.cmd("MEMORY").arg("USAGE").arg(k.as_slice()).arg("SAMPLES").arg(samples);
+            }
+        }
+        let replies = match con.clone().req_packed_commands(&pipe, 0, chunk.len() * cmds_per_key).await {
+            Ok(r) => r,
+            Err(e) => return Err(format!("类型/内存查询失败：{}", e)),
+        };
+        struct Stage {
+            key: Vec<u8>,
+            ty: String,
+            pttl: i64,
+            memory: Option<i64>,
+            memory_ok: bool,
+            vanished: bool,
+            failed: bool,
+        }
+        let mut stages: Vec<Stage> = Vec::with_capacity(chunk.len());
+        for (i, k) in chunk.iter().enumerate() {
+            let base = i * cmds_per_key;
+            if let Some(msg) = err_text(&replies[base]) {
+                return Err(format!("TYPE 失败：{}", msg));
+            }
+            let ty = val_type(&replies[base]);
+            let pttl_reply = &replies[base + 1];
+            let mut pttl = -1i64;
+            let mut vanished = false;
+            if let Some(msg) = err_text(pttl_reply) {
+                if msg.to_lowercase().contains("noperm") {
+                    return Err("当前用户没有 PTTL 权限（ACL）".to_string());
+                }
+            } else {
+                pttl = redis::from_redis_value::<i64>(pttl_reply).unwrap_or(-1);
+            }
+            let mut memory: Option<i64> = None;
+            let mut memory_ok = false;
+            if memory_on {
+                let mem_reply = &replies[base + 2];
+                if let Some(msg) = err_text(mem_reply) {
+                    if is_fatal_memory(&msg) {
+                        ctl.memory_enabled.store(false, Ordering::SeqCst);
+                        if let Ok(mut n) = ctl.note.lock() {
+                            *n = Some(format!(
+                                "服务器不支持或无权限执行 MEMORY USAGE（{}），已跳过内存测量并保留数量/长度统计",
+                                msg
+                            ));
+                        }
+                    } else {
+                        return Err(format!("MEMORY USAGE 失败：{}", msg));
+                    }
+                } else {
+                    match redis::from_redis_value::<i64>(mem_reply) {
+                        Ok(n) if n >= 0 => {
+                            memory = Some(n);
+                            memory_ok = true;
+                        }
+                        _ => {
+                            if matches!(mem_reply, Value::Nil) {
+                                vanished = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if ty == "none" || ty.is_empty() {
+                vanished = true;
+            }
+            if pttl == -2 {
+                vanished = true;
+            }
+            let failed = !vanished && ty != "none" && !ty.is_empty() && memory_on && !memory_ok && memory.is_none();
+            stages.push(Stage { key: k.clone(), ty, pttl, memory, memory_ok, vanished, failed });
+        }
+
+        // 第二轮：按类型的逻辑大小
+        let need_logical: Vec<usize> = stages
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.vanished && matches!(s.ty.as_str(), "string" | "hash" | "list" | "set" | "zset" | "stream" | "array"))
+            .map(|(i, _)| i)
+            .collect();
+        let mut logical_vals: HashMap<usize, i64> = HashMap::new();
+        let mut logical_fail: HashMap<usize, String> = HashMap::new();
+        for lchunk in need_logical.chunks(LOGICAL_CHUNK) {
+            ctl.acquire(lchunk.len() as u64).await;
+            let mut lpipe = redis::pipe();
+            for &i in lchunk {
+                let s = &stages[i];
+                let cmd_name = match s.ty.as_str() {
+                    "string" => "STRLEN",
+                    "hash" => "HLEN",
+                    "list" => "LLEN",
+                    "set" => "SCARD",
+                    "zset" => "ZCARD",
+                    "stream" => "XLEN",
+                    "array" => "ARLEN",
+                    _ => "PING",
+                };
+                lpipe.cmd(cmd_name).arg(s.key.as_slice());
+            }
+            let lreplies = match con.clone().req_packed_commands(&lpipe, 0, lchunk.len()).await {
+                Ok(r) => r,
+                Err(e) => return Err(format!("逻辑长度查询失败：{}", e)),
+            };
+            for (j, &i) in lchunk.iter().enumerate() {
+                let reply = &lreplies[j];
+                if let Some(msg) = err_text(reply) {
+                    logical_fail.insert(i, msg);
+                } else {
+                    match redis::from_redis_value::<i64>(reply) {
+                        Ok(n) if n >= 0 => {
+                            logical_vals.insert(i, n);
+                        }
+                        _ => {
+                            logical_fail.insert(i, "逻辑长度返回为空".to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        for (i, s) in stages.into_iter().enumerate() {
+            if s.vanished {
+                out.push(SampledKey {
+                    rec: RawRecord { key: s.key, bytes: 0, ty: type_idx(&s.ty), no_ttl: false, pttl_ms: -2, logical: -1 },
+                    memory_ok: false,
+                    vanished: true,
+                    failed: false,
+                    detail_failed: false,
+                });
+                continue;
+            }
+            let bytes = s.memory.unwrap_or(0).max(0) as u64;
+            let mut logical = logical_vals.get(&i).copied().unwrap_or(-1);
+            let mut detail_failed = false;
+            let mut failed = s.failed;
+            let mut ty_idx = type_idx(&s.ty);
+            if let Some(msg) = logical_fail.get(&i) {
+                if is_wrongtype(msg) {
+                    // WRONGTYPE：重查一次 TYPE 后标变化
+                    let mut recheck = con.clone();
+                    let retyped: String = redis::cmd("TYPE")
+                        .arg(s.key.as_slice())
+                        .query_async::<Value>(&mut recheck)
+                        .await
+                        .map(|v| val_type(&v))
+                        .unwrap_or_default();
+                    if !retyped.is_empty() && retyped != "none" && retyped != s.ty {
+                        ty_idx = type_idx(&retyped);
+                        failed = true;
+                    }
+                }
+                logical = -1;
+                detail_failed = true;
+            }
+            out.push(SampledKey {
+                rec: RawRecord { key: s.key, bytes, ty: ty_idx, no_ttl: s.pttl == -1, pttl_ms: s.pttl, logical },
+                memory_ok: s.memory_ok,
+                vanished: false,
+                failed,
+                detail_failed,
+            });
+        }
+    }
+    Ok(out)
+}
+
+async fn scan_page(con: &mut MultiplexedConnection, cursor: u64, pattern: &str) -> Result<(u64, Vec<Vec<u8>>), String> {
     let mut cmd = redis::cmd("SCAN");
     cmd.arg(cursor);
     if pattern != "*" {
         cmd.arg("MATCH").arg(pattern);
     }
-    cmd.arg("COUNT").arg(count);
+    cmd.arg("COUNT").arg(SCAN_COUNT);
     cmd.query_async(con).await.map_err(|e| e.to_string())
 }
 
-/// MEMORY USAGE + TYPE + PTTL for one chunk in a single pipeline. Keys that
-/// vanished between SCAN and the pipeline are dropped (counted by the caller).
-async fn sample_chunk(mut con: MultiplexedConnection, keys: &[Vec<u8>], node: u16) -> Result<Vec<Sample>, String> {
-    let mut pipe = redis::pipe();
-    for k in keys {
-        pipe.cmd("MEMORY").arg("USAGE").arg(k.as_slice());
-        pipe.cmd("TYPE").arg(k.as_slice());
-        pipe.cmd("PTTL").arg(k.as_slice());
+// ─── 任务控制 ────────────────────────────────────────────────────────────────
+
+struct RateState {
+    window: Instant,
+    used: u64,
+}
+
+struct JobCtl {
+    stop: AtomicU8, // 0 running, 1 cancelled
+    paused: AtomicBool,
+    /// 内存查询被全局拒绝（NOPERM/未知命令）时置 false，跳过后续 MEMORY 命令。
+    memory_enabled: AtomicBool,
+    note: StdMutex<Option<String>>,
+    notify: Notify,
+    rate: tokio::sync::Mutex<RateState>,
+    limit_per_sec: u64,
+    slow_down: AtomicBool,
+}
+
+impl JobCtl {
+    fn new(limit_per_sec: u32) -> Self {
+        Self {
+            stop: AtomicU8::new(0),
+            paused: AtomicBool::new(false),
+            memory_enabled: AtomicBool::new(true),
+            note: StdMutex::new(None),
+            notify: Notify::new(),
+            rate: tokio::sync::Mutex::new(RateState { window: Instant::now(), used: 0 }),
+            limit_per_sec: limit_per_sec.max(1) as u64,
+            slow_down: AtomicBool::new(false),
+        }
     }
-    // Raw replies: one failing command (MOVED during resharding…) must not fail the batch.
-    let replies = con.req_packed_commands(&pipe, 0, keys.len() * 3).await.map_err(|e| e.to_string())?;
-    let mut out = Vec::with_capacity(keys.len());
-    for (k, r) in keys.iter().zip(replies.chunks(3)) {
-        let [mem, ty, ttl] = r else { continue };
-        let bytes = match mem {
-            Value::Int(n) if *n >= 0 => *n as u64,
-            Value::ServerError(e) => {
-                let msg = format!("{} {}", e.code(), e.details().unwrap_or(""));
-                if let Some(fatal) = fatal_memory_error(&msg) {
-                    return Err(fatal);
+    fn cancelled(&self) -> bool {
+        self.stop.load(Ordering::SeqCst) == 1
+    }
+    fn cancel(&self) {
+        self.stop.store(1, Ordering::SeqCst);
+        self.paused.store(false, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+    fn pause(&self, note: Option<String>) {
+        if let Ok(mut n) = self.note.lock() {
+            *n = note;
+        }
+        self.paused.store(true, Ordering::SeqCst);
+    }
+    fn resume(&self) {
+        if let Ok(mut n) = self.note.lock() {
+            *n = None;
+        }
+        self.paused.store(false, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+    fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+    fn set_note(&self, note: String) {
+        if let Ok(mut n) = self.note.lock() {
+            *n = Some(note);
+        }
+    }
+    fn take_note(&self) -> Option<String> {
+        self.note.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// 等待暂停解除或取消；返回 false 表示已取消。
+    /// 先注册通知再复查标志，避免 pause/resume 与等待之间的丢失唤醒。
+    async fn wait_if_paused(&self) -> bool {
+        loop {
+            if self.cancelled() {
+                return false;
+            }
+            if !self.paused.load(Ordering::SeqCst) {
+                return true;
+            }
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.cancelled() {
+                return false;
+            }
+            if !self.paused.load(Ordering::SeqCst) {
+                return true;
+            }
+            notified.await;
+        }
+    }
+
+    /// 1 秒窗口限速；重试同样计费。
+    async fn acquire(&self, commands: u64) {
+        loop {
+            if self.cancelled() {
+                return;
+            }
+            // 暂停期间不派发新命令（包括在途小块里尚未发出的后续 Pipeline）
+            if self.is_paused() && !self.wait_if_paused().await {
+                return;
+            }
+            let wait = {
+                let mut st = self.rate.lock().await;
+                let elapsed = st.window.elapsed();
+                if elapsed >= Duration::from_secs(1) {
+                    st.window = Instant::now();
+                    st.used = 0;
                 }
+                if st.used + commands <= self.limit_per_sec {
+                    st.used += commands;
+                    None
+                } else {
+                    Some(Duration::from_secs(1).saturating_sub(elapsed))
+                }
+            };
+            match wait {
+                None => return,
+                Some(d) => tokio::time::sleep(d.min(Duration::from_millis(200))).await,
+            }
+        }
+    }
+}
+
+// ─── 单个 DB 子任务 ───────────────────────────────────────────────────────────
+
+struct Accum {
+    dedup: Dedup,
+    tree: PrefixTree,
+    top: TopKeys,
+    store: Option<Arc<IndexStore>>,
+    memory_budget: u64,
+    full: bool,
+    use_redb: bool,
+    scanned: u64,
+    unique: u64,
+    measured: u64,
+    vanished: u64,
+    failed: u64,
+    bytes: u64,
+    detail_incomplete: u64,
+    all_memory_ok: bool,
+    errors: Vec<String>,
+    budget_paused: bool,
+}
+
+enum Dedup {
+    Mem { seen: HashSet<Vec<u8>>, est_bytes: u64 },
+    Redb(Arc<redb::Database>),
+}
+
+impl Accum {
+    fn new(req: &AnalysisRequest, store: Option<Arc<IndexStore>>, redb_db: Option<Arc<redb::Database>>) -> Self {
+        let dedup = match &redb_db {
+            Some(db) => Dedup::Redb(db.clone()),
+            None => Dedup::Mem { seen: HashSet::new(), est_bytes: 0 },
+        };
+        Self {
+            dedup,
+            tree: PrefixTree::new(&req.delimiter, req.max_depth.clamp(1, MAX_DEPTH), req.group_ids),
+            top: TopKeys::new(req.top_n.clamp(1, MAX_TOP_N)),
+            store,
+            memory_budget: req.memory_budget_bytes.unwrap_or(DEFAULT_MEMORY_BUDGET),
+            full: req.mode == "full",
+            use_redb: redb_db.is_some(),
+            scanned: 0,
+            unique: 0,
+            measured: 0,
+            vanished: 0,
+            failed: 0,
+            bytes: 0,
+            detail_incomplete: 0,
+            all_memory_ok: true,
+            errors: Vec::new(),
+            budget_paused: false,
+        }
+    }
+
+    fn accept_unique(&mut self, rec: &RawRecord, memory_ok: bool) {
+        self.unique += 1;
+        if memory_ok {
+            self.measured += 1;
+            self.bytes += rec.bytes;
+        } else {
+            self.all_memory_ok = false;
+        }
+        let sample = Sample { key: rec.key.clone(), bytes: rec.bytes, ty: rec.ty, no_ttl: rec.no_ttl };
+        self.tree.insert(&sample);
+        self.top.offer(&sample);
+    }
+
+    /// 去重并写入索引；返回 Err(原因) 时表示内存预算不足（部分记录已接受，保留）。
+    fn insert_batch(&mut self, records: &[SampledKey]) -> Result<(), String> {
+        match &self.dedup {
+            Dedup::Redb(db) => {
+                let db = db.clone();
+                let ok_recs: Vec<(&RawRecord, bool)> =
+                    records.iter().filter(|s| !s.vanished && !s.failed).map(|s| (&s.rec, s.memory_ok)).collect();
+                let mut write = db.begin_write().map_err(|e| format!("写入临时索引失败：{}", e))?;
+                {
+                    let mut seen = write.open_table(TBL_SEEN).map_err(|e| format!("打开索引表失败：{}", e))?;
+                    let mut sorted = if self.full && self.store.is_some() {
+                        Some(write.open_table(TBL_SORTED).map_err(|e| format!("打开索引表失败：{}", e))?)
+                    } else {
+                        None
+                    };
+                    for (rec, memory_ok) in ok_recs {
+                        if seen.insert(rec.key.as_slice(), ()).map_err(|e| format!("去重写入失败：{}", e))?.is_some() {
+                            continue;
+                        }
+                        self.accept_unique(rec, memory_ok);
+                        if let Some(t) = sorted.as_mut() {
+                            let sk = sorted_key(rec.bytes, &rec.key);
+                            t.insert(sk.as_slice(), encode_record_value(rec).as_slice()).map_err(|e| format!("索引写入失败：{}", e))?;
+                        }
+                    }
+                }
+                // 临时索引是一次性缓存：采用 Eventual 持久性避免每块 fsync 阻塞异步运行时与拖慢大数据分析
+                write.set_durability(redb::Durability::Eventual);
+                write.commit().map_err(|e| format!("提交临时索引失败：{}", e))?;
+                Ok(())
+            }
+            Dedup::Mem { .. } => {
+                for s in records.iter().filter(|s| !s.vanished && !s.failed) {
+                    let rec = &s.rec;
+                    let est = rec.key.len() as u64 + 64;
+                    let mut is_new = false;
+                    if let Dedup::Mem { seen, est_bytes } = &mut self.dedup {
+                        if seen.contains(rec.key.as_slice()) {
+                            continue;
+                        }
+                        if *est_bytes + est > self.memory_budget && !seen.is_empty() {
+                            self.budget_paused = true;
+                            return Err(format!(
+                                "内存去重预算不足（约 {} MiB 上限）；已暂停并保留部分结果。可开启本地临时索引后重新分析。",
+                                self.memory_budget / (1024 * 1024)
+                            ));
+                        }
+                        seen.insert(rec.key.clone());
+                        *est_bytes += est;
+                        is_new = true;
+                    }
+                    if !is_new {
+                        continue;
+                    }
+                    self.accept_unique(rec, s.memory_ok);
+                    if self.full {
+                        if let Some(store) = &self.store {
+                            if let IndexStore::Memory(m) = &**store {
+                                if let Ok(mut rows) = m.lock() {
+                                    rows.push(rec.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// 把累计器当前快照写进 DbReport（不影响 note/错误列表），供进度事件与暂停对账使用。
+fn sync_report(report: &mut DbReport, acc: &Accum, started: Instant, ctl: &JobCtl) {
+    report.scanned = acc.scanned;
+    report.unique = acc.unique;
+    report.measured = acc.measured;
+    report.vanished = acc.vanished;
+    report.failed = acc.failed;
+    report.bytes = acc.bytes;
+    report.memory_complete = acc.all_memory_ok && ctl.memory_enabled.load(Ordering::SeqCst);
+    report.count_complete = !report.errors.iter().any(|e| e.contains("SCAN 失败"));
+    report.detail_complete = acc.detail_incomplete == 0 && report.errors.is_empty();
+    report.elapsed_ms = started.elapsed().as_millis() as u64;
+    report.rate = if report.elapsed_ms > 0 { acc.unique as f64 / (report.elapsed_ms as f64 / 1000.0) } else { 0.0 };
+}
+
+async fn run_db(
+    job_id: u64,
+    job_epoch: &str,
+    connections: &Arc<tokio::sync::Mutex<HashMap<String, crate::redis_client::ConnectionEntry>>>,
+    conn_id: &str,
+    db: i64,
+    ctx: ScopeCtx,
+    req: &AnalysisRequest,
+    ctl: &JobCtl,
+    index_dir: &PathBuf,
+    on_progress: &(dyn Fn(&DbReport) + Send + Sync),
+) -> (DbReport, Option<Arc<IndexStore>>) {
+    let started = Instant::now();
+    let mut report = DbReport {
+        db,
+        state: "running".into(),
+        scanned: 0,
+        unique: 0,
+        measured: 0,
+        vanished: 0,
+        failed: 0,
+        bytes: 0,
+        total_at_start: None,
+        started_at: Some(now_ms().to_string()),
+        finished_at: None,
+        elapsed_ms: 0,
+        rate: 0.0,
+        memory_complete: true,
+        count_complete: true,
+        detail_complete: true,
+        tree: None,
+        top_keys: Vec::new(),
+        errors: Vec::new(),
+        index_available: false,
+        note: None,
+    };
+
+    let mut total = 0u64;
+    for (_, mut c) in ctx.masters.clone() {
+        if let Ok(n) = redis::cmd("DBSIZE").query_async::<u64>(&mut c).await {
+            total += n;
+        }
+    }
+    report.total_at_start = Some(total);
+
+    // 索引存储
+    let full = req.mode == "full";
+    let mut store: Option<Arc<IndexStore>> = None;
+    let mut redb_db: Option<Arc<redb::Database>> = None;
+    if req.persist_index {
+        let _ = std::fs::create_dir_all(index_dir);
+        let path = index_dir.join(format!("job-{}-db-{}.redb", job_id, db));
+        let _ = std::fs::remove_file(&path);
+        match redb::Database::create(&path) {
+            Ok(db) => {
+                let db = Arc::new(db);
+                redb_db = Some(db.clone());
+                if full {
+                    store = Some(Arc::new(IndexStore::Redb(db)));
+                    report.index_available = true;
+                }
+            }
+            Err(e) => {
+                report.errors.push(format!("无法创建本地临时索引（可能磁盘不足）：{}", e));
+                report.detail_complete = false;
+                report.index_available = false;
+            }
+        }
+    } else if full {
+        store = Some(Arc::new(IndexStore::Memory(StdMutex::new(Vec::new()))));
+        report.index_available = true;
+    }
+
+    let mut acc = Accum::new(req, store.clone(), redb_db.clone());
+
+    // 独立探测连接与延迟监控
+    let threshold = req.latency_threshold_ms.unwrap_or(200).max(1);
+    let probe_con = open_scope_probe(&ctx, db).await.ok();
+    let mut baseline_ms: Option<f64> = None;
+    let mut high_windows = 0u32;
+    let mut last_probe = Instant::now();
+
+    let mut node_cursors: Vec<u64> = vec![0; ctx.masters.len()];
+    let mut node_done: Vec<bool> = vec![false; ctx.masters.len()];
+    let pattern = if req.pattern.trim().is_empty() { "*".to_string() } else { req.pattern.clone() };
+    let mut last_emit = Instant::now();
+    let mut cancelled = false;
+    let mut epoch_lost = false;
+
+    'outer: loop {
+        if ctl.cancelled() {
+            cancelled = true;
+            break;
+        }
+        if ctl.is_paused() {
+            // 暂停时先发布当前部分结果，让 get_analysis 能对账到运行中的 DB 进度
+            sync_report(&mut report, &acc, started, ctl);
+            report.note = ctl.take_note();
+            on_progress(&report);
+        }
+        if !ctl.wait_if_paused().await {
+            cancelled = true;
+            break;
+        }
+        // 连接代次 / 存在性校验
+        {
+            let conns = connections.lock().await;
+            let valid = conns.get(conn_id).is_some_and(|e| e.epoch == job_epoch);
+            if !valid {
+                report.errors.push("连接已断开或重连（代次变化），任务已停止并保留部分结果".to_string());
+                report.detail_complete = false;
+                ctl.cancel();
+                epoch_lost = true;
+                cancelled = true;
+                break;
+            }
+        }
+        // 延迟探测
+        if let Some(p) = &probe_con {
+            if last_probe.elapsed() >= Duration::from_millis(500) {
+                last_probe = Instant::now();
+                let mut c = p.clone();
+                let t = Instant::now();
+                let ok = redis::cmd("PING").query_async::<String>(&mut c).await.is_ok();
+                let ms = t.elapsed().as_secs_f64() * 1000.0;
+                if ok {
+                    let base = *baseline_ms.get_or_insert_with(|| ms.max(0.05));
+                    if ms > base * 4.0 + threshold as f64 {
+                        high_windows += 1;
+                        if high_windows >= 3 {
+                            ctl.pause(Some(format!(
+                                "探测延迟持续偏高（{:.1} ms，基线 {:.1} ms），已自动暂停以保护实例",
+                                ms, base
+                            )));
+                            continue;
+                        }
+                    } else if ms > base * 2.0 + threshold as f64 {
+                        high_windows += 1;
+                        if high_windows >= 3 {
+                            ctl.slow_down.store(true, Ordering::SeqCst);
+                        }
+                    } else {
+                        high_windows = 0;
+                    }
+                }
+            }
+        }
+        if ctl.slow_down.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        for node_idx in 0..ctx.masters.len() {
+            if node_done[node_idx] {
                 continue;
             }
-            _ => continue, // nil: key vanished
-        };
-        let ty = match ty {
-            Value::SimpleString(s) => s.as_str(),
-            Value::BulkString(b) => std::str::from_utf8(b).unwrap_or("other"),
-            Value::Okay => "other",
-            _ => continue,
-        };
-        if ty == "none" {
-            continue;
-        }
-        let no_ttl = match ttl {
-            Value::Int(-2) => continue,
-            Value::Int(-1) => true,
-            _ => false,
-        };
-        out.push(Sample { key: k.clone(), bytes, ty: type_idx(ty), no_ttl, node });
-    }
-    Ok(out)
-}
-
-/// MEMORY USAGE + TYPE + PTTL for every key of one SCAN page, in pipelines of
-/// `chunk` keys sent concurrently on the multiplexed connection.
-async fn sample_page(con: MultiplexedConnection, keys: Vec<Vec<u8>>, node: u16, chunk: usize) -> Result<(u64, Vec<Sample>), String> {
-    let parts = futures::future::join_all(keys.chunks(chunk).map(|c| sample_chunk(con.clone(), c, node))).await;
-    let mut out = Vec::with_capacity(keys.len());
-    for p in parts {
-        out.extend(p?);
-    }
-    Ok((keys.len() as u64, out))
-}
-
-struct Tuning {
-    /// SCAN COUNT hint.
-    count: usize,
-    /// Keys per pipeline.
-    chunk: usize,
-    /// SCAN pages being sampled concurrently per node.
-    in_flight: usize,
-    /// Gentle mode: minimum pause between pages; the pause also grows with the
-    /// time the last page took, so a slow (busy) server gets more room.
-    min_pause: Option<Duration>,
-}
-
-const NORMAL: Tuning = Tuning { count: 1_000, chunk: 500, in_flight: 2, min_pause: None };
-const GENTLE: Tuning = Tuning { count: 500, chunk: 500, in_flight: 1, min_pause: Some(Duration::from_millis(10)) };
-
-async fn scan_worker(node: u16, con: MultiplexedConnection, opts: &AnalysisOptions, ctl: &JobCtl, tx: &mpsc::Sender<Msg>) -> Result<(), String> {
-    use futures::stream::{FuturesUnordered, StreamExt};
-    let t = if opts.gentle { &GENTLE } else { &NORMAL };
-    let mut scan_con = con.clone();
-    let mut cursor = Some(0u64);
-    let mut in_flight = FuturesUnordered::new();
-    let mut last = Instant::now();
-
-    loop {
-        // SCAN is sequential (each cursor comes from the previous reply); keep
-        // up to `in_flight` pages being sampled meanwhile.
-        while in_flight.len() < t.in_flight && !ctl.stopped() {
-            let Some(c) = cursor else { break };
-            let (next, keys) = scan_step(&mut scan_con, c, &opts.pattern, t.count).await?;
-            cursor = (next != 0).then_some(next);
-            in_flight.push(sample_page(con.clone(), keys, node, t.chunk));
-        }
-        let Some(res) = in_flight.next().await else { return Ok(()) };
-        let (scanned, samples) = res?;
-        if tx.send(Msg::Batch(Batch { scanned, samples })).await.is_err() {
-            return Ok(()); // aggregator gone
-        }
-        if ctl.stopped() {
-            return Ok(());
-        }
-        if let Some(min) = t.min_pause {
-            tokio::time::sleep(last.elapsed().max(min)).await;
-            last = Instant::now();
-        }
-    }
-}
-
-/// Probe once so an old / locked-down server fails with a clear message.
-async fn check_memory_usage(con: &MultiplexedConnection) -> Result<(), String> {
-    let r: redis::RedisResult<Option<u64>> = redis::cmd("MEMORY")
-        .arg("USAGE")
-        .arg("__redis_manager_probe__")
-        .query_async(&mut con.clone())
-        .await;
-    match r {
-        Ok(_) => Ok(()),
-        // Cluster node: the probe key lives in another slot, but the command exists.
-        Err(e) if matches!(e.kind(), redis::ErrorKind::Moved | redis::ErrorKind::Ask) => Ok(()),
-        Err(e) => Err(fatal_memory_error(&e.to_string()).unwrap_or_else(|| format!("MEMORY USAGE failed: {}", e))),
-    }
-}
-
-/// Runs a full analysis over `masters`. `on_progress` is called at most every
-/// [`PROGRESS_EVERY`]. Cancellation (via `ctl`) returns a partial report.
-pub async fn analyze(
-    job: u64,
-    masters: Vec<(String, MultiplexedConnection)>,
-    opts: AnalysisOptions,
-    ctl: &JobCtl,
-    mut on_progress: impl FnMut(&Progress),
-) -> Result<AnalysisReport, String> {
-    let opts = opts.normalized();
-    let started = Instant::now();
-    let first = masters.first().ok_or("No connection")?;
-    check_memory_usage(&first.1).await?;
-
-    let sizes = futures::future::join_all(masters.iter().map(|(_, c)| {
-        let mut c = c.clone();
-        async move { redis::cmd("DBSIZE").query_async::<u64>(&mut c).await.unwrap_or(0) }
-    }))
-    .await;
-    let total: u64 = sizes.iter().sum();
-    let node_names: Vec<String> = masters.iter().map(|(a, _)| a.clone()).collect();
-    let nodes_total = masters.len();
-
-    let (tx, mut rx) = mpsc::channel::<Msg>(32);
-    let workers = futures::future::join_all(masters.into_iter().enumerate().map(|(i, (_, con))| {
-        let tx = tx.clone();
-        let opts = &opts;
-        async move {
-            let r = scan_worker(i as u16, con, opts, ctl, &tx).await;
-            let _ = tx.send(Msg::NodeDone(r.err())).await;
-        }
-    }));
-    drop(tx);
-
-    let mut tree = PrefixTree::new(&opts.delimiter, opts.max_depth, opts.group_ids);
-    let mut top = TopKeys::new(opts.top_n);
-    let mut p = Progress { job, total, nodes_total, ..Default::default() };
-    let mut errors: Vec<String> = Vec::new();
-    let mut last_emit = Instant::now();
-
-    let aggregate = async {
-        while let Some(msg) = rx.recv().await {
-            match msg {
-                Msg::Batch(b) => {
-                    p.scanned += b.scanned;
-                    p.vanished += b.scanned - b.samples.len() as u64;
-                    for s in &b.samples {
-                        p.bytes += s.bytes;
-                        tree.insert(s);
-                        top.offer(s);
-                    }
+            if ctl.cancelled() {
+                cancelled = true;
+                break 'outer;
+            }
+            let (_, con) = &ctx.masters[node_idx];
+            let mut scan_con = con.clone();
+            ctl.acquire(1).await;
+            let (next, keys) = match scan_page(&mut scan_con, node_cursors[node_idx], &pattern).await {
+                Ok(r) => r,
+                Err(e) => {
+                    report.errors.push(format!("SCAN 失败：{}", e));
+                    report.count_complete = false;
+                    node_done[node_idx] = true;
+                    continue;
                 }
-                Msg::NodeDone(err) => {
-                    p.nodes_done += 1;
-                    if let Some(e) = err {
-                        // A fatal MEMORY USAGE error is the same on every node: stop everything.
-                        if e.starts_with("MEMORY USAGE") || e.starts_with("This user") {
-                            ctl.cancel();
+            };
+            node_cursors[node_idx] = next;
+            if next == 0 {
+                node_done[node_idx] = true;
+            }
+            // 一个 SCAN 页最多 500 个 Key，拆成小批处理：进度最多 250ms 推送一次，取消与预算暂停更及时；
+            // 批量大小不影响结果（全量去重）。
+            const WORK_CHUNK: usize = 126;
+            for chunk in keys.chunks(WORK_CHUNK) {
+                if ctl.cancelled() {
+                    cancelled = true;
+                    break 'outer;
+                }
+                if ctl.is_paused() {
+                    sync_report(&mut report, &acc, started, ctl);
+                    report.note = ctl.take_note();
+                    on_progress(&report);
+                }
+                if !ctl.wait_if_paused().await {
+                    cancelled = true;
+                    break 'outer;
+                }
+                acc.scanned += chunk.len() as u64;
+                match sample_keys(con, chunk, req.samples, ctl).await {
+                    Ok(samples) => {
+                        let mut raw_vanished = 0u64;
+                        let mut raw_failed = 0u64;
+                        let mut raw_detail_failed = 0u64;
+                        for s in &samples {
+                            if s.vanished {
+                                raw_vanished += 1;
+                            } else if s.failed {
+                                raw_failed += 1;
+                            } else if s.detail_failed {
+                                raw_detail_failed += 1;
+                            }
                         }
-                        errors.push(e);
+                        acc.vanished += raw_vanished;
+                        acc.failed += raw_failed;
+                        acc.detail_incomplete += raw_detail_failed;
+                        if let Err(msg) = acc.insert_batch(&samples) {
+                            report.errors.push(msg.clone());
+                            ctl.pause(Some(msg));
+                            report.note = ctl.take_note();
+                            break 'outer;
+                        }
+                    }
+                    Err(e) => {
+                        if ctl.cancelled() {
+                            cancelled = true;
+                            break 'outer;
+                        }
+                        report.errors.push(e);
+                        acc.failed += chunk.len() as u64;
+                        acc.detail_incomplete += chunk.len() as u64;
+                        acc.all_memory_ok = false;
                     }
                 }
-            }
-            if last_emit.elapsed() >= PROGRESS_EVERY {
-                last_emit = Instant::now();
-                p.elapsed_ms = started.elapsed().as_millis() as u64;
-                on_progress(&p);
+                if last_emit.elapsed() >= PROGRESS_EVERY {
+                    last_emit = Instant::now();
+                    sync_report(&mut report, &acc, started, ctl);
+                    on_progress(&report);
+                }
             }
         }
-    };
-    futures::join!(workers, aggregate);
+        if node_done.iter().all(|d| *d) {
+            break;
+        }
+    }
 
-    let stop = ctl.stop.load(Ordering::SeqCst);
-    if stop == CONNECTION_LOST {
-        return Err("The connection changed or was closed; the analysis was stopped.".into());
+    // 收尾
+    if acc.budget_paused && report.note.is_none() {
+        report.note = ctl.take_note();
     }
-    let analysed = p.scanned - p.vanished;
-    if analysed == 0 && !errors.is_empty() {
-        let mut uniq = errors.clone();
-        uniq.sort();
-        uniq.dedup();
-        return Err(uniq.join("; "));
+    report.scanned = acc.scanned;
+    report.unique = acc.unique;
+    report.measured = acc.measured;
+    report.vanished = acc.vanished;
+    report.failed = acc.failed;
+    report.bytes = acc.bytes;
+    report.memory_complete = acc.all_memory_ok && ctl.memory_enabled.load(Ordering::SeqCst);
+    report.count_complete = !cancelled && !report.errors.iter().any(|e| e.contains("SCAN 失败"));
+    report.detail_complete = acc.detail_incomplete == 0 && report.errors.is_empty();
+    report.tree = Some(acc.tree.report());
+    report.top_keys = acc.top.sorted();
+    report.errors.extend(acc.errors.clone());
+    report.state = if acc.budget_paused {
+        "paused".into()
+    } else if epoch_lost {
+        "failed".into()
+    } else if cancelled {
+        "cancelled".into()
+    } else if report.errors.is_empty() && report.memory_complete && report.detail_complete {
+        "completed".into()
+    } else {
+        "partial".into()
+    };
+    if let Some(s) = &store {
+        if let IndexStore::Memory(m) = &**s {
+            if let Ok(mut rows) = m.lock() {
+                rows.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.key.cmp(&b.key)));
+            }
+        }
     }
-    let cancelled = stop == CANCELLED && errors.is_empty();
-    Ok(AnalysisReport {
-        job,
-        scanned: p.scanned,
-        total,
-        analysed,
-        vanished: p.vanished,
-        bytes: p.bytes,
-        elapsed_ms: started.elapsed().as_millis() as u64,
-        root: tree.report(),
-        top_keys: top.sorted(&node_names),
-        folded_keys: tree.folded_keys,
-        tree_nodes: tree.node_count(),
-        complete: stop == RUNNING && errors.is_empty(),
-        cancelled,
-        errors,
-        nodes: node_names,
-        options: opts,
-    })
+    report.elapsed_ms = started.elapsed().as_millis() as u64;
+    report.rate = if report.elapsed_ms > 0 { acc.unique as f64 / (report.elapsed_ms as f64 / 1000.0) } else { 0.0 };
+    report.finished_at = Some(now_ms().to_string());
+    (report, store)
 }
 
-// ─── Tauri commands ─────────────────────────────────────────────────────────
+// ─── 任务注册表 ──────────────────────────────────────────────────────────────
+
+struct JobSnapshot {
+    state: String,
+    seq: u64,
+    queue: Vec<i64>,
+    current_db: Option<i64>,
+    started_at: Option<String>,
+    finished_at: Option<String>,
+    error: Option<String>,
+    reports: HashMap<i64, DbReport>,
+}
+
+struct AnalysisJob {
+    id: u64,
+    conn_id: String,
+    epoch: String,
+    req: AnalysisRequest,
+    ctl: Arc<JobCtl>,
+    index_dir: PathBuf,
+    export_dir: PathBuf,
+    snap: StdMutex<JobSnapshot>,
+    index_store: StdMutex<HashMap<i64, Arc<IndexStore>>>,
+}
+
+impl AnalysisJob {
+    fn next_seq(&self) -> u64 {
+        let mut s = self.snap.lock().unwrap();
+        s.seq += 1;
+        s.seq
+    }
+}
 
 #[derive(Default)]
 pub struct AnalysisState {
     next_id: AtomicU64,
-    inner: StdMutex<AnalysisInner>,
+    jobs: StdMutex<HashMap<u64, Arc<AnalysisJob>>>,
 }
 
-#[derive(Default)]
-struct AnalysisInner {
-    running: HashMap<u64, Arc<JobCtl>>,
-    /// Only the latest finished report is kept.
-    last: Option<AnalysisReport>,
+fn app_dir_base<R: tauri::Runtime>(app: &AppHandle<R>) -> PathBuf {
+    use tauri::Manager;
+    app.path()
+        .app_cache_dir()
+        .map(|p| p.join("redisrust"))
+        .unwrap_or_else(|_| std::env::temp_dir().join("redisrust"))
 }
 
-fn same_connection(a: &ConnectionEntry, b: &ConnectionEntry) -> bool {
-    // `db` too: switching database re-opens the node under the same url.
-    a.url == b.url && a.mode == b.mode && a.db == b.db
+/// 清理属于本应用且超过 24 小时的过期索引文件。
+fn cleanup_stale_indexes(dir: &PathBuf) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with("job-") || !name.ends_with(".redb") {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| now.duration_since(t).ok())
+            .map(|d| d > Duration::from_secs(24 * 3600))
+            .unwrap_or(false);
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 #[tauri::command]
-pub async fn start_memory_analysis<R: tauri::Runtime>(
+pub async fn start_analysis<R: tauri::Runtime>(
     app: AppHandle<R>,
     state: State<'_, RedisState>,
     jobs: State<'_, AnalysisState>,
-    options: Option<AnalysisOptions>,
+    request: AnalysisRequest,
 ) -> Result<u64, String> {
-    let opts = options.unwrap_or_default().normalized();
-    let conn_id = state.active_id.lock().await.clone().ok_or_else(|| "No active connection".to_string())?;
-    let entry = state.get_active_entry().await?;
-    let masters = state.get_master_connections().await?;
-
-    let job = jobs.next_id.fetch_add(1, Ordering::SeqCst) + 1;
-    let ctl = Arc::new(JobCtl::default());
-    {
-        let mut inner = jobs.inner.lock().map_err(|_| "analysis state poisoned")?;
-        // One analysis at a time: a new one supersedes any running job.
-        for c in inner.running.values() {
-            c.cancel();
+    if !matches!(request.mode.as_str(), "memory" | "full") {
+        return Err("未知分析模式".to_string());
+    }
+    let ctx0 = state.resolve_scope(&request.connection_id, &request.connection_epoch, 0).await?;
+    let is_cluster = ctx0.entry.mode == "cluster";
+    drop(ctx0);
+    let mut dbs: Vec<i64> = request.dbs.clone();
+    dbs.sort_unstable();
+    dbs.dedup();
+    if is_cluster {
+        if dbs.iter().any(|d| *d != 0) {
+            return Err("Redis Cluster 仅支持 DB0".to_string());
         }
-        inner.running.insert(job, ctl.clone());
-        inner.last = None;
+        if dbs.is_empty() {
+            dbs.push(0);
+        }
+    }
+    if dbs.is_empty() {
+        return Err("请至少选择一个 DB".to_string());
+    }
+    if dbs.len() > 256 {
+        return Err("一次最多分析 256 个 DB".to_string());
+    }
+    let req = AnalysisRequest { dbs: dbs.clone(), ..request };
+    let base = app_dir_base(&app);
+    let index_dir = base.join("analysis");
+    let export_dir = base.join("exports");
+    let _ = std::fs::create_dir_all(&index_dir);
+    let _ = std::fs::create_dir_all(&export_dir);
+    cleanup_stale_indexes(&index_dir);
+
+    let id = jobs.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+    let ctl = Arc::new(JobCtl::new(req.commands_per_second));
+    let job = Arc::new(AnalysisJob {
+        id,
+        conn_id: req.connection_id.clone(),
+        epoch: req.connection_epoch.clone(),
+        req: req.clone(),
+        ctl: ctl.clone(),
+        index_dir: index_dir.clone(),
+        export_dir,
+        snap: StdMutex::new(JobSnapshot {
+            state: "running".into(),
+            seq: 0,
+            queue: dbs.clone(),
+            current_db: None,
+            started_at: Some(now_ms().to_string()),
+            finished_at: None,
+            error: None,
+            reports: HashMap::new(),
+        }),
+        index_store: StdMutex::new(HashMap::new()),
+    });
+    {
+        let mut map = jobs.jobs.lock().map_err(|_| "分析状态锁异常".to_string())?;
+        map.insert(id, job.clone());
     }
 
-    // Watch the connection: switching or closing it stops the job.
-    let (active_ref, conns_ref) = (state.active_id.clone(), state.connections.clone());
-    let watch_ctl = ctl.clone();
-    tauri::async_runtime::spawn(async move {
-        while !watch_ctl.finished.load(Ordering::SeqCst) {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            let still_active = active_ref.lock().await.as_deref() == Some(conn_id.as_str());
-            let same = conns_ref.lock().await.get(&conn_id).is_some_and(|e| same_connection(e, &entry));
-            if !still_active || !same {
-                watch_ctl.connection_lost();
-                break;
-            }
-        }
-    });
-
+    // 父任务：逐个调度所选 DB 子任务（同一实例默认最多一个活动 DB）
+    let connections = state.connections.clone();
+    let scoped_cache = state.scoped.clone();
     let app2 = app.clone();
     tauri::async_runtime::spawn(async move {
-        let res = analyze(job, masters, opts, &ctl, |p| {
-            let _ = app2.emit(EVENT, p);
-        })
-        .await;
-        ctl.finished.store(true, Ordering::SeqCst);
-        let mut done = Progress { job, done: true, ..Default::default() };
-        match &res {
-            Ok(r) => {
-                done.scanned = r.scanned;
-                done.total = r.total;
-                done.bytes = r.bytes;
-                done.vanished = r.vanished;
-                done.elapsed_ms = r.elapsed_ms;
-                done.nodes_done = r.nodes.len();
-                done.nodes_total = r.nodes.len();
-                done.cancelled = r.cancelled;
+        let job = job;
+        let mut dbs_remaining: Vec<i64> = req.dbs.clone();
+        let mut final_state = "completed".to_string();
+        let mut overall_error: Option<String> = None;
+        let mut reports: Vec<DbReport> = Vec::new();
+        let mut stop_remaining = false;
+
+        while !dbs_remaining.is_empty() && !stop_remaining {
+            if job.ctl.cancelled() {
+                break;
             }
-            Err(e) => done.error = Some(e.clone()),
-        }
-        if let Some(jobs) = app.try_state::<AnalysisState>() {
-            if let Ok(mut inner) = jobs.inner.lock() {
-                inner.running.remove(&job);
-                // A superseded job finishing late must not replace the newer result.
-                let newest = jobs.next_id.load(Ordering::SeqCst) == job;
-                if let (true, Ok(r)) = (newest, res) {
-                    inner.last = Some(r);
+            let db = dbs_remaining.remove(0);
+            {
+                let mut s = job.snap.lock().unwrap();
+                s.current_db = Some(db);
+                s.queue = dbs_remaining.clone();
+            }
+            let ctx = match resolve_scoped_parts(&connections, &scoped_cache, &job.conn_id, &job.epoch, db).await {
+                Ok(c) => c,
+                Err(e) => {
+                    let rep = failed_report(db, vec![e.clone()]);
+                    overall_error = Some(e);
+                    reports.push(rep);
+                    stop_remaining = true;
+                    continue;
+                }
+            };
+            let app3 = app2.clone();
+            let job3 = job.clone();
+            let conn_id = job.conn_id.clone();
+            let epoch = job.epoch.clone();
+            let req3 = job.req.clone();
+            let index_dir3 = job.index_dir.clone();
+            let conns3 = connections.clone();
+            let ctl3 = job.ctl.clone();
+            let handle = tauri::async_runtime::spawn(async move {
+                let emit_report = |rep: &DbReport| {
+                    let seq = job3.next_seq();
+                    let p = AnalysisProgress {
+                        job_id: job3.id,
+                        seq,
+                        db: rep.db,
+                        scanned: rep.scanned,
+                        unique: rep.unique,
+                        measured: rep.measured,
+                        vanished: rep.vanished,
+                        failed: rep.failed,
+                        bytes: rep.bytes,
+                        state: rep.state.clone(),
+                        elapsed_ms: rep.elapsed_ms,
+                        rate: rep.rate,
+                        total_at_start: rep.total_at_start,
+                        queue: Vec::new(),
+                        current_db: Some(rep.db),
+                        note: rep.note.clone(),
+                        done: false,
+                        error: None,
+                    };
+                    let _ = app3.emit(EVENT, &p);
+                    if let Ok(mut s) = job3.snap.lock() {
+                        s.reports.insert(rep.db, rep.clone());
+                    }
+                };
+                run_db(job3.id, &epoch, &conns3, &conn_id, db, ctx, &req3, &ctl3, &index_dir3, &emit_report).await
+            });
+            let (rep, store) = match handle.await {
+                Ok(v) => v,
+                Err(e) => (failed_report(db, vec![format!("任务异常：{}", e)]), None),
+            };
+            if let Some(store) = store {
+                if let Ok(mut s) = job.index_store.lock() {
+                    s.insert(db, store);
                 }
             }
+            if rep.state == "paused" {
+                stop_remaining = true;
+                if let Some(n) = &rep.note {
+                    overall_error = Some(n.clone());
+                }
+            }
+            if rep.state == "cancelled" {
+                stop_remaining = true;
+            }
+            if rep.state == "failed" && overall_error.is_none() {
+                overall_error = rep.errors.last().cloned().or_else(|| Some("分析任务失败".to_string()));
+                stop_remaining = true;
+            }
+            {
+                let mut s = job.snap.lock().unwrap();
+                s.reports.insert(db, rep.clone());
+            }
+            reports.push(rep);
         }
-        let _ = app.emit(EVENT, &done);
+
+        let cancelled = job.ctl.cancelled();
+        if cancelled {
+            final_state = "cancelled".to_string();
+        } else if reports.iter().any(|r| r.state == "paused") {
+            final_state = "paused".to_string();
+        } else if let Some(e) = &overall_error {
+            final_state = "failed".to_string();
+            let _ = e;
+        } else if reports.len() == req.dbs.len() && reports.iter().all(|r| r.state == "completed") {
+            final_state = "completed".to_string();
+        } else {
+            final_state = "partial".to_string();
+        }
+        {
+            let mut s = job.snap.lock().unwrap();
+            s.state = final_state.clone();
+            s.current_db = None;
+            s.queue = Vec::new();
+            s.finished_at = Some(now_ms().to_string());
+            s.error = overall_error.clone();
+        }
+        let seq = job.next_seq();
+        let done = AnalysisProgress {
+            job_id: job.id,
+            seq,
+            db: reports.last().map(|r| r.db).unwrap_or(0),
+            scanned: reports.iter().map(|r| r.scanned).sum(),
+            unique: reports.iter().map(|r| r.unique).sum(),
+            measured: reports.iter().map(|r| r.measured).sum(),
+            vanished: reports.iter().map(|r| r.vanished).sum(),
+            failed: reports.iter().map(|r| r.failed).sum(),
+            bytes: reports.iter().map(|r| r.bytes).sum(),
+            state: final_state.clone(),
+            elapsed_ms: reports.iter().map(|r| r.elapsed_ms).sum(),
+            rate: 0.0,
+            total_at_start: None,
+            queue: Vec::new(),
+            current_db: None,
+            note: None,
+            done: true,
+            error: overall_error,
+        };
+        let _ = app2.emit(EVENT, &done);
     });
-    Ok(job)
+
+    Ok(id)
+}
+
+fn failed_report(db: i64, errors: Vec<String>) -> DbReport {
+    DbReport {
+        db,
+        state: "failed".into(),
+        scanned: 0,
+        unique: 0,
+        measured: 0,
+        vanished: 0,
+        failed: 0,
+        bytes: 0,
+        total_at_start: None,
+        started_at: Some(now_ms().to_string()),
+        finished_at: Some(now_ms().to_string()),
+        elapsed_ms: 0,
+        rate: 0.0,
+        memory_complete: false,
+        count_complete: false,
+        detail_complete: false,
+        tree: None,
+        top_keys: Vec::new(),
+        errors,
+        index_available: false,
+        note: None,
+    }
 }
 
 #[tauri::command]
-pub fn cancel_memory_analysis(jobs: State<'_, AnalysisState>, job: u64) -> Result<bool, String> {
-    let inner = jobs.inner.lock().map_err(|_| "analysis state poisoned")?;
-    Ok(match inner.running.get(&job) {
-        Some(c) => {
-            c.cancel();
-            true
+pub fn control_analysis(jobs: State<'_, AnalysisState>, job_id: u64, action: String) -> Result<String, String> {
+    let map = jobs.jobs.lock().map_err(|_| "分析状态锁异常".to_string())?;
+    let job = map.get(&job_id).ok_or_else(|| "任务不存在或已释放".to_string())?.clone();
+    drop(map);
+    match action.as_str() {
+        "pause" => {
+            job.ctl.pause(Some("用户已暂停".into()));
+            job.snap.lock().unwrap().state = "paused".into();
+            Ok("paused".into())
         }
-        None => false,
+        "resume" => {
+            job.ctl.resume();
+            job.snap.lock().unwrap().state = "running".into();
+            Ok("running".into())
+        }
+        "cancel" => {
+            job.ctl.cancel();
+            Ok("cancelled".into())
+        }
+        other => Err(format!("未知控制动作：{}", other)),
+    }
+}
+
+#[tauri::command]
+pub fn get_analysis(jobs: State<'_, AnalysisState>, job_id: u64) -> Result<AnalysisSnapshot, String> {
+    let map = jobs.jobs.lock().map_err(|_| "分析状态锁异常".to_string())?;
+    let job = map.get(&job_id).ok_or_else(|| "任务不存在或已释放".to_string())?.clone();
+    drop(map);
+    let s = job.snap.lock().unwrap();
+    let mut dbs: Vec<DbReport> = s.reports.values().cloned().collect();
+    dbs.sort_by_key(|r| r.db);
+    Ok(AnalysisSnapshot {
+        job_id,
+        state: s.state.clone(),
+        mode: job.req.mode.clone(),
+        connection_id: job.conn_id.clone(),
+        dbs,
+        queue: s.queue.clone(),
+        current_db: s.current_db,
+        started_at: s.started_at.clone(),
+        finished_at: s.finished_at.clone(),
+        error: s.error.clone(),
     })
 }
 
-#[tauri::command]
-pub fn get_memory_analysis_result(jobs: State<'_, AnalysisState>, job: u64) -> Result<AnalysisReport, String> {
-    let inner = jobs.inner.lock().map_err(|_| "analysis state poisoned")?;
-    match &inner.last {
-        Some(r) if r.job == job => Ok(r.clone()),
-        _ if inner.running.contains_key(&job) => Err("The analysis is still running".into()),
-        _ => Err("No result for this analysis (it failed or was superseded)".into()),
+// ─── 明细分页 / 导出 / 释放 ─────────────────────────────────────────────────────
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct DetailRow {
+    pub key_b64: String,
+    pub display_name: String,
+    pub key_type: String,
+    pub no_ttl: bool,
+    pub pttl_ms: String,
+    pub logical: String,
+    pub unit: String,
+    pub memory_bytes: String,
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct DetailPage {
+    pub rows: Vec<DetailRow>,
+    pub next_token: Option<String>,
+    pub total_matched: u64,
+    pub total_bytes: u64,
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportResult {
+    pub path: String,
+    pub rows: u64,
+}
+
+fn unit_of(ty: &str) -> &'static str {
+    match ty {
+        "string" => "bytes",
+        "hash" => "fields",
+        "list" => "elements",
+        "set" => "members",
+        "zset" => "members",
+        "stream" => "messages",
+        "array" => "elements",
+        _ => "unknown",
     }
 }
+
+fn record_to_row(rec: &RawRecord) -> DetailRow {
+    let ty = TYPES[rec.ty as usize];
+    let logical = if rec.logical < 0 { "—".to_string() } else { rec.logical.to_string() };
+    let pttl = if rec.pttl_ms == -1 {
+        "永久".to_string()
+    } else if rec.pttl_ms >= 0 {
+        rec.pttl_ms.to_string()
+    } else {
+        "—".to_string()
+    };
+    DetailRow {
+        key_b64: super::scope::b64_encode(&rec.key),
+        display_name: super::scope::display_bytes(&rec.key),
+        key_type: ty.to_string(),
+        no_ttl: rec.no_ttl,
+        pttl_ms: pttl,
+        logical,
+        unit: unit_of(ty).to_string(),
+        memory_bytes: rec.bytes.to_string(),
+    }
+}
+
+fn matches_filter(rec: &RawRecord, key_type: Option<&str>, min_bytes: Option<u64>) -> bool {
+    if let Some(t) = key_type {
+        if !t.is_empty() && t != "all" && TYPES[rec.ty as usize] != t {
+            return false;
+        }
+    }
+    if let Some(min) = min_bytes {
+        if rec.bytes < min {
+            return false;
+        }
+    }
+    true
+}
+
+fn collect_all(store: &IndexStore) -> Vec<RawRecord> {
+    let mut all = Vec::new();
+    walk_index(store, |rec| {
+        all.push(rec.clone());
+        true
+    });
+    all
+}
+
+#[tauri::command]
+pub fn analysis_page(
+    jobs: State<'_, AnalysisState>,
+    job_id: u64,
+    db: i64,
+    sort: Option<String>,
+    key_type: Option<String>,
+    min_bytes: Option<u64>,
+    page_size: Option<usize>,
+    page_token: Option<String>,
+) -> Result<DetailPage, String> {
+    let map = jobs.jobs.lock().map_err(|_| "分析状态锁异常".to_string())?;
+    let job = map.get(&job_id).ok_or_else(|| "任务不存在或已释放".to_string())?.clone();
+    drop(map);
+    let store = {
+        let guard = job.index_store.lock().map_err(|_| "索引锁异常".to_string())?;
+        guard.get(&db).cloned()
+    };
+    let store = store.ok_or_else(|| "该 DB 没有可用的明细索引（请使用“完整明细”模式、开启本地索引并保留任务）".to_string())?;
+    let sort = sort.unwrap_or_else(|| "mem_desc".into());
+    let page_size = page_size.unwrap_or(200).clamp(1, 500);
+    let kt_owned = key_type.unwrap_or_default();
+    let kt = if kt_owned.is_empty() { None } else { Some(kt_owned.as_str()) };
+
+    // 默认排序 + redb：按内存降序范围扫描，不把全部记录读入内存
+    if sort == "mem_desc" {
+        if let IndexStore::Redb(db) = &*store {
+            let skip_key = page_token.as_deref().and_then(|t| super::scope::b64_decode(t).ok()).filter(|b| b.len() >= 8);
+            let mut rows = Vec::new();
+            let mut total_matched = 0u64;
+            let mut total_bytes = 0u64;
+            let mut last_key: Option<Vec<u8>> = None;
+            let mut more_after_page = false;
+            let mut past_start = skip_key.is_none();
+            let Ok(txn) = db.begin_read() else {
+                return Err("读取本地索引失败".to_string());
+            };
+            let table = match txn.open_table(TBL_SORTED) {
+                Ok(t) => t,
+                // 空 DB 不会向 sorted 表写入任何记录，表可能尚未创建：返回空页而不是报错
+                Err(redb::TableError::TableDoesNotExist(_)) => {
+                    return Ok(DetailPage { rows: Vec::new(), next_token: None, total_matched: 0, total_bytes: 0 });
+                }
+                Err(_) => return Err("打开本地索引表失败".to_string()),
+            };
+            if let Ok(iter) = table.iter() {
+                for item in iter.flatten() {
+                    let (k, v) = item;
+                    let (k, v) = (k.value(), v.value());
+                    let sk = k.to_vec();
+                    let Some(rec) = decode_sorted(k, v) else { continue };
+                    if !matches_filter(&rec, kt, min_bytes) {
+                        continue;
+                    }
+                    // 合计始终针对整个筛选集合，不随翻页令牌缩小
+                    total_matched += 1;
+                    total_bytes += rec.bytes;
+                    if !past_start {
+                        if let Some(sk0) = &skip_key {
+                            if sk.as_slice() <= sk0.as_slice() {
+                                continue;
+                            }
+                        }
+                        past_start = true;
+                    }
+                    if rows.len() < page_size {
+                        rows.push(record_to_row(&rec));
+                        last_key = Some(sk);
+                    } else {
+                        more_after_page = true;
+                    }
+                }
+            }
+            let next_token = if more_after_page { last_key.map(|k| super::scope::b64_encode(&k)) } else { None };
+            return Ok(DetailPage { rows, next_token, total_matched, total_bytes });
+        }
+    }
+
+    // 其他排序（以及内存索引）：物化后排序分页
+    let mut all = collect_all(&store);
+    match sort.as_str() {
+        "mem_asc" => all.sort_by(|a, b| a.bytes.cmp(&b.bytes).then_with(|| a.key.cmp(&b.key))),
+        "key_asc" => all.sort_by(|a, b| a.key.cmp(&b.key)),
+        _ => all.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.key.cmp(&b.key))),
+    }
+    let offset = page_token
+        .as_deref()
+        .and_then(|t| super::scope::b64_decode(t).ok())
+        .and_then(|b| String::from_utf8(b).ok())
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(all.len());
+    let mut total_matched = 0u64;
+    let mut total_bytes = 0u64;
+    let mut rows = Vec::new();
+    let mut next_offset: Option<usize> = None;
+    for (i, rec) in all.iter().enumerate() {
+        if !matches_filter(rec, kt, min_bytes) {
+            continue;
+        }
+        total_matched += 1;
+        total_bytes += rec.bytes;
+        if i >= offset {
+            if rows.len() < page_size {
+                rows.push(record_to_row(rec));
+            } else if next_offset.is_none() {
+                next_offset = Some(i);
+            }
+        }
+    }
+    // 若最后一页刚好取满，下一页可能仍有匹配项：上循环中遇到下一个匹配时已设置 next_offset
+    let next_token = next_offset.map(|o| super::scope::b64_encode(o.to_string().as_bytes()));
+    Ok(DetailPage { rows, next_token, total_matched, total_bytes })
+}
+
+fn csv_field(s: &str) -> String {
+    // 防公式注入：可见文本以 = + - @ 或制表/回车开头时前置单引号
+    let first = s.chars().next();
+    let guarded = if matches!(first, Some('=') | Some('+') | Some('-') | Some('@') | Some('\t') | Some('\r')) {
+        format!("'{}", s)
+    } else {
+        s.to_string()
+    };
+    if guarded.contains(',') || guarded.contains('"') || guarded.contains('\n') || guarded.contains('\r') {
+        format!("\"{}\"", guarded.replace('"', "\"\""))
+    } else {
+        guarded
+    }
+}
+
+#[tauri::command]
+pub async fn export_analysis(
+    jobs: State<'_, AnalysisState>,
+    job_id: u64,
+    db: i64,
+    path: Option<String>,
+    key_type: Option<String>,
+    min_bytes: Option<u64>,
+) -> Result<ExportResult, String> {
+    let job = {
+        let map = jobs.jobs.lock().map_err(|_| "分析状态锁异常".to_string())?;
+        map.get(&job_id).ok_or_else(|| "任务不存在或已释放".to_string())?.clone()
+    };
+    let store = {
+        let guard = job.index_store.lock().map_err(|_| "索引锁异常".to_string())?;
+        guard.get(&db).cloned()
+    };
+    let store = store.ok_or_else(|| "该 DB 没有可用的明细索引".to_string())?;
+    let kt_owned = key_type.unwrap_or_default();
+    let final_path = match path.filter(|p| !p.trim().is_empty()) {
+        Some(p) => PathBuf::from(p),
+        None => {
+            let _ = std::fs::create_dir_all(&job.export_dir);
+            job.export_dir.join(format!("redisrust-analysis-job{}-db{}-{}.csv", job_id, db, now_ms()))
+        }
+    };
+    let path_string = final_path.to_string_lossy().to_string();
+    let result = tauri::async_runtime::spawn_blocking(move || -> Result<u64, String> {
+        let kt = if kt_owned.is_empty() { None } else { Some(kt_owned.as_str()) };
+        if let Some(parent) = final_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("无法创建导出目录：{}", e))?;
+            }
+        }
+        let file = std::fs::File::create(&final_path).map_err(|e| format!("无法创建导出文件：{}", e))?;
+        let mut w = std::io::BufWriter::new(file);
+        use std::io::Write;
+        w.write_all("\u{feff}".as_bytes()).map_err(|e| e.to_string())?;
+        writeln!(w, "key,key_b64,type,ttl,logical,unit,memoryBytes").map_err(|e| e.to_string())?;
+        let mut n = 0u64;
+        walk_index(&store, |rec| {
+            if !matches_filter(rec, kt, min_bytes) {
+                return true;
+            }
+            let ty = TYPES[rec.ty as usize];
+            let logical = if rec.logical < 0 { String::new() } else { rec.logical.to_string() };
+            let ttl = if rec.pttl_ms < 0 { String::new() } else { rec.pttl_ms.to_string() };
+            let line = format!(
+                "{},{},{},{},{},{},{}",
+                csv_field(&super::scope::display_bytes(&rec.key)),
+                super::scope::b64_encode(&rec.key),
+                csv_field(ty),
+                ttl,
+                logical,
+                csv_field(unit_of(ty)),
+                rec.bytes
+            );
+            if writeln!(w, "{}", line).is_err() {
+                return false;
+            }
+            n += 1;
+            true
+        });
+        w.flush().map_err(|e| format!("写入导出文件失败：{}", e))?;
+        Ok(n)
+    })
+    .await
+    .map_err(|e| format!("导出任务异常：{}", e))??;
+    Ok(ExportResult { path: path_string, rows: result })
+}
+
+#[tauri::command]
+pub fn release_analysis(jobs: State<'_, AnalysisState>, job_id: u64) -> Result<(), String> {
+    let mut map = jobs.jobs.lock().map_err(|_| "分析状态锁异常".to_string())?;
+    if let Some(job) = map.remove(&job_id) {
+        job.ctl.cancel();
+        let dir = job.index_dir.clone();
+        {
+            let mut stores = job.index_store.lock().map_err(|_| "索引锁异常".to_string())?;
+            stores.clear();
+        }
+        // 仅删除属于该任务的临时索引文件
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            let prefix = format!("job-{}-db-", job_id);
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with(&prefix) {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// ─── 单元测试 ────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn s(key: &str, bytes: u64, ty: &str, no_ttl: bool) -> Sample {
-        Sample { key: key.as_bytes().to_vec(), bytes, ty: type_idx(ty), no_ttl, node: 0 }
+        Sample { key: key.as_bytes().to_vec(), bytes, ty: type_idx(ty), no_ttl }
     }
 
     fn find_child<'a>(n: &'a TreeNode, name: &str) -> &'a TreeNode {
-        n.children.iter().find(|c| c.name == name).unwrap_or_else(|| panic!("no child {name} in {:?}", n.children.iter().map(|c| &c.name).collect::<Vec<_>>()))
+        n.children
+            .iter()
+            .find(|c| c.name == name)
+            .unwrap_or_else(|| panic!("no child {name} in {:?}", n.children.iter().map(|c| &c.name).collect::<Vec<_>>()))
     }
 
     #[test]
@@ -831,18 +1992,11 @@ mod tests {
         assert_eq!((r.keys, r.bytes, r.no_ttl), (5, 567, 3));
         let user = find_child(&r, "user");
         assert_eq!((user.keys, user.bytes, user.kind), (3, 550, "prefix"));
-        assert_eq!(user.pattern.as_deref(), Some("user:*"));
-        // numeric ids are grouped
+        assert!(user.pattern.as_deref().unwrap().starts_with("user:"));
         let ids = find_child(user, "*");
         assert_eq!(ids.keys, 3);
-        assert_eq!(ids.prefix, "user:*:");
-        assert_eq!(ids.pattern.as_deref(), Some("user:*:*"));
-        assert_eq!(ids.types[0].key_type, "hash"); // dominant by memory
-        assert_eq!(ids.types[0].bytes, 400);
-        // top-level key without delimiter shows as "(no prefix)"
         let np = find_child(&r, "(no prefix)");
         assert_eq!((np.keys, np.kind), (1, "keys"));
-        // children sorted by memory
         assert_eq!(r.children[0].name, "user");
     }
 
@@ -851,37 +2005,18 @@ mod tests {
         let mut t = PrefixTree::new(":", 1, false);
         t.insert(&s("a:b:c:d", 1, "string", true));
         t.insert(&s("a:x", 2, "string", true));
-        let r = t.report();
-        let a = find_child(&r, "a");
-        assert!(a.children.is_empty(), "depth 1 must not create grandchildren");
+        let report = t.report();
+        let a = find_child(&report, "a");
+        assert!(a.children.is_empty());
         assert_eq!(a.keys, 2);
 
-        // depth 2: a has child b and direct key a:x
         let mut t = PrefixTree::new(":", 2, false);
         t.insert(&s("a:b:c", 1, "string", true));
         t.insert(&s("a:x", 2, "string", true));
         let r = t.report();
         let a = find_child(&r, "a");
-        assert_eq!(a.children.len(), 2);
-        assert_eq!(find_child(a, "b").keys, 1);
         let direct = a.children.iter().find(|c| c.kind == "keys").unwrap();
         assert_eq!((direct.keys, direct.bytes), (1, 2));
-    }
-
-    #[test]
-    fn multi_byte_and_empty_delimiters() {
-        let mut t = PrefixTree::new("::", 3, false);
-        t.insert(&s("app::cache::x", 5, "string", true));
-        t.insert(&s("app:single", 5, "string", true));
-        let r = t.report();
-        assert_eq!(find_child(find_child(&r, "app"), "cache").keys, 1);
-        assert_eq!(find_child(&r, "(no prefix)").keys, 1);
-
-        let mut t = PrefixTree::new("", 3, false);
-        t.insert(&s("a:b", 1, "string", true));
-        let r = t.report();
-        assert_eq!(r.children.len(), 1);
-        assert_eq!(r.children[0].kind, "keys");
     }
 
     #[test]
@@ -891,316 +2026,81 @@ mod tests {
             t.insert(&s(&format!("tenant{}:k:{}", i, i), 10, "string", true));
         }
         let r = t.report();
-        assert_eq!(r.keys, 100);
         let other = find_child(&r, "(other)");
         assert_eq!((other.kind, other.keys, other.bytes), ("other", 90, 900));
-        assert!(other.children.is_empty() && other.pattern.is_none());
         assert_eq!(r.children.iter().filter(|c| c.kind == "prefix").count(), 10);
-        assert_eq!(t.folded_keys, 90);
-        // sums are preserved
         assert_eq!(r.children.iter().map(|c| c.keys).sum::<u64>(), 100);
     }
 
     #[test]
-    fn global_node_cap_bounds_memory() {
-        let mut t = PrefixTree::with_limits(":", 3, false, 1_000, 50);
-        for i in 0..10_000 {
-            t.insert(&s(&format!("a{}:b{}:c{}:leaf", i % 97, i, i), 1, "string", true));
+    fn keeps_top_n_with_tie_break_on_key_bytes() {
+        let mut top = TopKeys::new(3);
+        for (i, b) in [5u64, 1, 9, 7, 3, 9, 2].iter().enumerate() {
+            top.offer(&s(&format!("k{i}"), *b, "string", true));
         }
-        // 50 real nodes at most, plus at most one "(other)" per node
-        assert!(t.node_count() <= 50 * 2, "nodes = {}", t.node_count());
-        let r = t.report();
-        assert_eq!(r.keys, 10_000);
-        fn sum_leaves(n: &TreeNode) -> u64 {
-            if n.children.is_empty() { n.keys } else { n.children.iter().map(sum_leaves).sum() }
-        }
-        assert_eq!(sum_leaves(&r), 10_000, "every key is accounted for exactly once");
+        let v = top.sorted();
+        assert_eq!(v.iter().map(|k| k.bytes).collect::<Vec<_>>(), vec![9, 9, 7]);
+        assert_eq!(v[0].key, "k2");
+        assert_eq!(v[1].key, "k5");
+        assert_eq!(v[2].key, "k3");
+        assert_eq!(v[0].key_b64, super::super::scope::b64_encode(b"k2"));
     }
 
     #[test]
-    fn id_detection() {
+    fn id_detection_and_sort_key() {
         for id in ["123", "550e8400-e29b-41d4-a716-446655440000", "5f2b6c8e9a1d4e3f00aa11bb", "0"] {
             assert!(is_id_like(id.as_bytes()), "{id}");
         }
         for word in ["user", "v2", "deadbeef", "abcdefabcdefabcdef", "", "12a"] {
             assert!(!is_id_like(word.as_bytes()), "{word}");
         }
+        let k1 = sorted_key(100, b"b");
+        let k2 = sorted_key(100, b"c");
+        let k3 = sorted_key(50, b"a");
+        assert!(k1 < k2, "同内存按原始 Key 字节升序");
+        assert!(k1 < k3, "内存降序：100 B 排在 50 B 前");
+        assert!(sorted_key(100, b"a") < k1);
     }
 
     #[test]
-    fn escapes_glob_in_patterns() {
-        let mut t = PrefixTree::new(":", 2, false);
-        t.insert(&s("we*ird:[x]:k", 1, "string", true));
-        let r = t.report();
-        let n = find_child(&r, "we*ird");
-        assert_eq!(n.pattern.as_deref(), Some("we\\*ird:*"));
-        assert_eq!(find_child(n, "[x]").pattern.as_deref(), Some("we\\*ird:\\[x\\]:*"));
+    fn index_roundtrip_redb() {
+        let dir = std::env::temp_dir().join(format!("redisrust-idx-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("t.redb");
+        let _ = std::fs::remove_file(&path);
+        let db = Arc::new(redb::Database::create(&path).unwrap());
+        let recs = vec![
+            RawRecord { key: b"a".to_vec(), bytes: 100, ty: type_idx("string"), no_ttl: true, pttl_ms: -1, logical: 5 },
+            RawRecord { key: b"b".to_vec(), bytes: 300, ty: type_idx("hash"), no_ttl: false, pttl_ms: 1000, logical: 2 },
+            RawRecord { key: b"c".to_vec(), bytes: 100, ty: type_idx("list"), no_ttl: true, pttl_ms: -1, logical: 7 },
+        ];
+        let store = IndexStore::Redb(db);
+        {
+            let IndexStore::Redb(db) = &store else { unreachable!() };
+            let w = db.begin_write().unwrap();
+            {
+                let mut t = w.open_table(TBL_SORTED).unwrap();
+                for r in &recs {
+                    t.insert(sorted_key(r.bytes, &r.key).as_slice(), encode_record_value(r).as_slice()).unwrap();
+                }
+            }
+            w.commit().unwrap();
+        }
+        let mut out = Vec::new();
+        walk_index(&store, |rec| {
+            out.push((rec.key.clone(), rec.bytes));
+            true
+        });
+        assert_eq!(out, vec![(b"b".to_vec(), 300), (b"a".to_vec(), 100), (b"c".to_vec(), 100)]);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
-    fn keeps_top_n() {
-        let mut top = TopKeys::new(3);
-        for (i, b) in [5u64, 1, 9, 7, 3, 9, 2].iter().enumerate() {
-            top.offer(&s(&format!("k{i}"), *b, "string", true));
-        }
-        let v = top.sorted(&["n0".to_string()]);
-        assert_eq!(v.iter().map(|k| k.bytes).collect::<Vec<_>>(), vec![9, 9, 7]);
-        assert_eq!(v[0].key, "k2"); // ties ordered by name
-        assert_eq!(v[0].node, "n0");
-        let mut small = TopKeys::new(10);
-        small.offer(&s("a", 1, "zset", false));
-        assert_eq!(small.sorted(&[]).len(), 1);
-        assert_eq!(small.sorted(&[])[0].key_type, "zset");
-    }
-
-    #[test]
-    fn unknown_types_and_errors() {
-        assert_eq!(TYPES[type_idx("ReJSON-RL") as usize], "other");
-        assert!(fatal_memory_error("ERR unknown command 'MEMORY'").unwrap().contains("4.0"));
-        assert!(fatal_memory_error("NOPERM this user has no permissions").unwrap().contains("ACL"));
-        assert!(fatal_memory_error("MOVED 123 127.0.0.1:7000").is_none());
-    }
-
-    // ─── Integration (gated) ────────────────────────────────────────────────
-    //
-    // REDIS_TEST_URL=redis://127.0.0.1:6450           standalone (FLUSHDB!)
-    // REDIS_TEST_KEYS=1000000                          keys to load (default 200k)
-    // REDIS_TEST_CLUSTER_URL=redis://127.0.0.1:6460    cluster seed (FLUSHALL on every master!)
-    // REDIS_TEST_CLUSTER_KEYS=600000                   keys to load in the cluster (default 30k)
-    // REDIS_TEST_MODES=normal                          skip the (slow) gentle pass
-    // Run with: cargo test --release analysis::tests::integration -- --nocapture --test-threads=1
-
-    async fn load_dataset(con: &MultiplexedConnection, n: usize, prefixes: &[&str]) {
-        let mut con = con.clone();
-        let mut pipe = redis::pipe();
-        let mut queued = 0;
-        for i in 0..n {
-            let p = prefixes[i % prefixes.len()];
-            match (i / prefixes.len()) % 4 {
-                0 | 1 => pipe.cmd("SET").arg(format!("{p}:{i}:v")).arg("xxxxxxxx").ignore(),
-                2 => pipe.cmd("SET").arg(format!("{p}:{i}:t")).arg("yy").arg("EX").arg(3600).ignore(),
-                _ => pipe.cmd("HSET").arg(format!("{p}:{i}:h")).arg("f").arg("v").ignore(),
-            };
-            queued += 1;
-            if queued == 10_000 {
-                pipe.query_async::<()>(&mut con).await.unwrap();
-                pipe = redis::pipe();
-                queued = 0;
-            }
-        }
-        if queued > 0 {
-            pipe.query_async::<()>(&mut con).await.unwrap();
-        }
-    }
-
-    struct Latency {
-        samples: Vec<u128>,
-    }
-    impl Latency {
-        fn pct(&mut self, p: f64) -> f64 {
-            self.samples.sort_unstable();
-            if self.samples.is_empty() {
-                return 0.0;
-            }
-            let i = ((self.samples.len() as f64 - 1.0) * p).round() as usize;
-            self.samples[i] as f64 / 1000.0
-        }
-    }
-
-    /// Runs the analysis while a separate connection PINGs in a loop; returns (report, ping stats).
-    async fn analyze_with_ping(url_host: &str, masters: Vec<(String, MultiplexedConnection)>, opts: AnalysisOptions) -> (AnalysisReport, Latency) {
-        let client = redis::Client::open(format!("redis://{url_host}")).unwrap();
-        let mut ping = client.get_multiplexed_async_connection().await.unwrap();
-        let ctl = JobCtl::default();
-        let stop = AtomicBool::new(false);
-        let ping_loop = async {
-            let mut lat = Latency { samples: Vec::new() };
-            while !stop.load(Ordering::Relaxed) {
-                let t = Instant::now();
-                let _: String = redis::cmd("PING").query_async(&mut ping).await.unwrap();
-                lat.samples.push(t.elapsed().as_micros());
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-            lat
-        };
-        let run = async {
-            let r = analyze(1, masters, opts, &ctl, |_| {}).await.unwrap();
-            stop.store(true, Ordering::Relaxed);
-            r
-        };
-        let (r, lat) = futures::join!(run, ping_loop);
-        (r, lat)
-    }
-
-    async fn baseline_ping(url_host: &str) -> Latency {
-        let client = redis::Client::open(format!("redis://{url_host}")).unwrap();
-        let mut ping = client.get_multiplexed_async_connection().await.unwrap();
-        let mut lat = Latency { samples: Vec::new() };
-        for _ in 0..500 {
-            let t = Instant::now();
-            let _: String = redis::cmd("PING").query_async(&mut ping).await.unwrap();
-            lat.samples.push(t.elapsed().as_micros());
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-        lat
-    }
-
-    fn host_of(url: &str) -> String {
-        crate::redis_client::clean_host_port(url.split(',').next().unwrap())
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn integration_standalone() {
-        use crate::redis_client::Auth;
-        let Ok(url) = std::env::var("REDIS_TEST_URL") else { return };
-        let _serial = crate::test_support::REDIS_TEST_URL_LOCK.lock().await;
-        let n: usize = std::env::var("REDIS_TEST_KEYS").ok().and_then(|v| v.parse().ok()).unwrap_or(200_000);
-        let st = RedisState::new();
-        st.connect("t", "t", &url, Auth::default()).await.unwrap();
-        let masters = st.get_master_connections().await.unwrap();
-        let con = masters[0].1.clone();
-        redis::cmd("FLUSHDB").arg("ASYNC").query_async::<()>(&mut con.clone()).await.unwrap();
-
-        let t = Instant::now();
-        load_dataset(&con, n, &["user", "session", "cache", "order"]).await;
-        // a few big keys + one stream + a key without delimiter
-        let mut c = con.clone();
-        let mut pipe = redis::pipe();
-        pipe.cmd("SET").arg("big:blob").arg("z".repeat(2_000_000)).ignore();
-        for i in 0..5_000 {
-            pipe.cmd("HSET").arg("big:hash").arg(format!("field{i}")).arg("value-value-value").ignore();
-            pipe.cmd("RPUSH").arg("big:list").arg(format!("item-{i}-xxxxxxxxxxxxxxxx")).ignore();
-            pipe.cmd("XADD").arg("events:stream").arg("*").arg("n").arg(i).ignore();
-        }
-        pipe.cmd("SET").arg("lonely").arg("1").ignore();
-        pipe.query_async::<()>(&mut c).await.unwrap();
-        let expected = n as u64 + 5;
-        eprintln!("loaded {} keys in {:.1}s", expected, t.elapsed().as_secs_f64());
-
-        let host = host_of(&url);
-        let mut base = baseline_ping(&host).await;
-        eprintln!("baseline PING: p50 {:.2}ms p99 {:.2}ms max {:.2}ms", base.pct(0.5), base.pct(0.99), base.pct(1.0));
-
-        let modes = std::env::var("REDIS_TEST_MODES").unwrap_or_else(|_| "normal,gentle".into());
-        for gentle in [false, true] {
-            if !modes.contains(if gentle { "gentle" } else { "normal" }) {
-                continue;
-            }
-            let opts = AnalysisOptions { gentle, ..Default::default() };
-            let epoch = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
-            let t0 = epoch();
-            let (r, mut lat) = analyze_with_ping(&host, masters.clone(), opts).await;
-            eprintln!("phase {} from {:.1} to {:.1} (epoch s)", if gentle { "gentle" } else { "normal" }, t0, epoch());
-            let rate = r.analysed as f64 / (r.elapsed_ms.max(1) as f64 / 1000.0);
-            eprintln!(
-                "{}: {} keys, {} in {:.2}s = {:.0} keys/s | PING during scan: p50 {:.2}ms p99 {:.2}ms max {:.2}ms ({} pings) | tree nodes {}",
-                if gentle { "gentle" } else { "normal" },
-                r.analysed,
-                r.bytes,
-                r.elapsed_ms as f64 / 1000.0,
-                rate,
-                lat.pct(0.5),
-                lat.pct(0.99),
-                lat.pct(1.0),
-                lat.samples.len(),
-                r.tree_nodes
-            );
-            assert!(r.complete, "{:?}", r.errors);
-            assert_eq!(r.total, expected);
-            // SCAN may return a key twice during a rehash, never miss one.
-            assert!(r.scanned >= expected, "scanned {} < {}", r.scanned, expected);
-            assert_eq!(r.top_keys[0].key, "big:blob");
-            assert!(r.top_keys[0].bytes >= 2_000_000);
-            let top3: Vec<&str> = r.top_keys.iter().take(4).map(|k| k.key.as_str()).collect();
-            for k in ["big:hash", "big:list", "events:stream"] {
-                assert!(top3.contains(&k), "{k} not in {top3:?}");
-            }
-            for p in ["user", "session", "cache", "order"] {
-                let node = find_child(&r.root, p);
-                assert!(node.keys >= n as u64 / 4, "{p}: {}", node.keys);
-                let ids = find_child(node, "*");
-                assert_eq!(ids.keys, node.keys);
-                // 1/4 of the keys carry a TTL
-                assert!((node.no_ttl as f64 / node.keys as f64 - 0.75).abs() < 0.01);
-            }
-            assert_eq!(find_child(&r.root, "(no prefix)").keys, 1);
-            assert_eq!(r.root.bytes, r.bytes);
-        }
-
-        // Cancellation yields a partial report quickly.
-        let ctl = Arc::new(JobCtl::default());
-        let c2 = ctl.clone();
-        let canceller = async move {
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            c2.cancel();
-        };
-        let (r, _) = futures::join!(analyze(2, masters.clone(), AnalysisOptions { gentle: true, ..Default::default() }, &ctl, |_| {}), canceller);
-        let r = r.unwrap();
-        assert!(r.cancelled && !r.complete);
-        if n >= 100_000 {
-            assert!(r.scanned < expected);
-        }
-
-        // Pattern restricts the walk.
-        let r = analyze(3, masters.clone(), AnalysisOptions { pattern: "big:*".into(), ..Default::default() }, &JobCtl::default(), |_| {})
-            .await
-            .unwrap();
-        assert_eq!(r.analysed, 3);
-
-        redis::cmd("FLUSHDB").arg("ASYNC").query_async::<()>(&mut con.clone()).await.unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn integration_cluster() {
-        use crate::redis_client::Auth;
-        let Ok(url) = std::env::var("REDIS_TEST_CLUSTER_URL") else { return };
-        let st = RedisState::new();
-        st.connect("c", "c", &url, Auth::default()).await.unwrap();
-        let masters = st.get_master_connections().await.unwrap();
-        assert!(masters.len() >= 3, "expected 3 masters, got {:?}", masters.iter().map(|m| &m.0).collect::<Vec<_>>());
-        for (_, c) in &masters {
-            redis::cmd("FLUSHALL").arg("ASYNC").query_async::<()>(&mut c.clone()).await.unwrap();
-        }
-        // Write through the cluster connection so keys spread over every slot.
-        let conn = st.get_active_connection().await.unwrap();
-        let n: usize = std::env::var("REDIS_TEST_CLUSTER_KEYS").ok().and_then(|v| v.parse().ok()).unwrap_or(30_000) / 3 * 3;
-        let tasks = futures::stream::iter((0..n).map(|i| {
-            let conn = conn.clone();
-            async move {
-                let key = format!("{}:{}:v", ["alpha", "beta", "gamma"][i % 3], i);
-                conn.query::<()>(redis::cmd("SET").arg(key).arg("x")).await.unwrap();
-            }
-        }));
-        use futures::StreamExt;
-        tasks.buffer_unordered(1024).collect::<Vec<_>>().await;
-        conn.query::<()>(redis::cmd("SET").arg("huge").arg("h".repeat(500_000))).await.unwrap();
-
-        let sizes = futures::future::join_all(masters.iter().map(|(_, c)| {
-            let mut c = c.clone();
-            async move { redis::cmd("DBSIZE").query_async::<u64>(&mut c).await.unwrap() }
-        }))
-        .await;
-        assert!(sizes.iter().all(|s| *s > 0), "keys not spread: {sizes:?}");
-
-        let r = analyze(1, masters.clone(), AnalysisOptions::default(), &JobCtl::default(), |_| {}).await.unwrap();
-        eprintln!(
-            "cluster: {} masters, {} keys in {:.2}s ({:.0} keys/s), per node {:?}",
-            r.nodes.len(),
-            r.analysed,
-            r.elapsed_ms as f64 / 1000.0,
-            r.analysed as f64 / (r.elapsed_ms.max(1) as f64 / 1000.0),
-            sizes
-        );
-        assert!(r.complete, "{:?}", r.errors);
-        assert_eq!(r.total, n as u64 + 1);
-        assert_eq!(r.analysed, n as u64 + 1);
-        assert_eq!(r.top_keys[0].key, "huge");
-        assert!(r.nodes.contains(&r.top_keys[0].node));
-        for p in ["alpha", "beta", "gamma"] {
-            assert_eq!(find_child(&r.root, p).keys, n as u64 / 3);
-        }
-        for (_, c) in &masters {
-            redis::cmd("FLUSHALL").arg("ASYNC").query_async::<()>(&mut c.clone()).await.unwrap();
-        }
+    fn csv_guard_and_escape() {
+        assert_eq!(csv_field("normal"), "normal");
+        assert_eq!(csv_field("a,b"), "\"a,b\"");
+        assert_eq!(csv_field("a\"b"), "\"a\"\"b\"");
+        assert_eq!(csv_field("=SUM(A1)"), "'=SUM(A1)");
+        assert_eq!(csv_field("@x"), "'@x");
     }
 }

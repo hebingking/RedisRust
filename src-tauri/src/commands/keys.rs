@@ -32,7 +32,7 @@ pub struct KeyDetail {
     pub truncated: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone, Debug)]
 #[serde(tag = "type", content = "data")]
 pub enum KeyValue {
     String(String),
@@ -41,16 +41,24 @@ pub enum KeyValue {
     Set(Vec<String>),
     ZSet(Vec<ZSetMember>),
     Stream(super::streams::StreamData),
+    Array(Vec<ArrayItem>),
     Unknown(String),
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone, Debug)]
+pub struct ArrayItem {
+    /// 真实稀疏索引（保留空洞）。
+    pub index: i64,
+    pub value: String,
+}
+
+#[derive(Serialize, Clone, Debug)]
 pub struct HashField {
     pub field: String,
     pub value: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone, Debug)]
 pub struct ZSetMember {
     pub member: String,
     pub score: f64,
@@ -780,7 +788,7 @@ pub async fn execute_command(state: State<'_, RedisState>, command: String) -> R
 }
 
 /// redis-cli compatible tokenizer: quotes, and \n \t \" \\ \xHH escapes inside double quotes.
-fn parse_command_line(input: &str) -> Result<Vec<Vec<u8>>, String> {
+pub(crate) fn parse_command_line(input: &str) -> Result<Vec<Vec<u8>>, String> {
     let mut parts: Vec<Vec<u8>> = Vec::new();
     let mut cur: Vec<u8> = Vec::new();
     let mut has_token = false;
@@ -847,7 +855,7 @@ fn parse_command_line(input: &str) -> Result<Vec<Vec<u8>>, String> {
     Ok(parts)
 }
 
-fn quote_bytes(data: &[u8]) -> String {
+pub(crate) fn quote_bytes(data: &[u8]) -> String {
     match std::str::from_utf8(data) {
         Ok(s) => format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")),
         Err(_) => {
@@ -885,7 +893,7 @@ fn format_list<'a>(items: impl Iterator<Item = &'a redis::Value>, indent: usize,
     }
 }
 
-fn format_redis_value(value: &redis::Value, indent: usize) -> String {
+pub(crate) fn format_redis_value(value: &redis::Value, indent: usize) -> String {
     use redis::Value as V;
     match value {
         V::Nil => "(nil)".to_string(),

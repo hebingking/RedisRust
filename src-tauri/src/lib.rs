@@ -14,7 +14,10 @@ use redis_client::RedisState;
 use commands::connection::*;
 use commands::keys::*;
 use commands::bullmq::*;
-use commands::analysis::{cancel_memory_analysis, get_memory_analysis_result, start_memory_analysis, AnalysisState};
+use commands::analysis::{analysis_page, control_analysis, export_analysis, get_analysis, release_analysis, start_analysis, AnalysisState};
+use commands::browse::*;
+use commands::content_search::{read_content_batch, start_content_search, stop_content_search, ContentSearchState};
+use commands::scope::*;
 use commands::streams::{get_stream_entries, stream_add, stream_delete};
 
 /// Managed state and the command handler: every command the webview can invoke.
@@ -23,6 +26,7 @@ pub fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Bu
     builder
         .manage(RedisState::new())
         .manage(AnalysisState::default())
+        .manage(ContentSearchState::default())
         .invoke_handler(tauri::generate_handler![
             connect_redis,
             disconnect_redis,
@@ -63,9 +67,39 @@ pub fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Bu
             get_stream_entries,
             stream_add,
             stream_delete,
-            start_memory_analysis,
-            cancel_memory_analysis,
-            get_memory_analysis_result,
+            start_analysis,
+            control_analysis,
+            get_analysis,
+            analysis_page,
+            export_analysis,
+            release_analysis,
+            // 作用域化底层接口（RedisRust）
+            connection_epoch,
+            list_databases,
+            get_instance_overview,
+            slowlog_get,
+            browse_keys,
+            get_key_meta_batch,
+            get_key_detail_scoped,
+            set_key_value_scoped,
+            set_hash_field_scoped,
+            rename_hash_field_scoped,
+            delete_hash_field_scoped,
+            add_list_item_scoped,
+            set_list_item_scoped,
+            delete_list_item_scoped,
+            add_set_member_scoped,
+            delete_set_member_scoped,
+            add_zset_member_scoped,
+            delete_zset_member_scoped,
+            delete_keys_scoped,
+            rename_key_scoped,
+            set_key_ttl_scoped,
+            create_key_scoped,
+            execute_command_scoped,
+            start_content_search,
+            read_content_batch,
+            stop_content_search,
             secrets::secret_store,
             secrets::secret_delete,
             secrets::secret_copy,
@@ -74,6 +108,7 @@ pub fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Bu
             secrets::secret_rebind,
             // Connection layer: DB switcher, SSH host keys
             select_db,
+            set_legacy_context,
             get_keyspace,
             ssh_forget_host_key,
         ])
@@ -105,8 +140,6 @@ pub fn run() {
             if let Ok(dir) = app.path().app_config_dir() {
                 ssh_tunnel::set_known_hosts_path(dir.join("ssh_known_hosts.json"));
             }
-            #[cfg(desktop)]
-            app.handle().plugin(tauri_plugin_updater::Builder::new().build())?;
             Ok(())
         })
         .run(tauri::generate_context!())

@@ -18,7 +18,7 @@
   } from '$lib/types';
   import Icons from './Icons.svelte';
 
-  const PREFS = 'redis-manager-memory-analysis';
+  const PREFS = 'redisrust-memory-analysis';
   const EVENT = 'memory-analysis';
 
   // ─── options (persisted) ──────────────────────────────

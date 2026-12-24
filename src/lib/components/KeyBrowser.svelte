@@ -41,7 +41,7 @@
 
   const ROW_H = 26;
   const OVERSCAN = 10;
-  const PREFS = 'redis-manager-browser-prefs';
+  const PREFS = 'redisrust-browser-prefs';
 
   let searchBar: SearchBar;
   let listEl: HTMLDivElement;

@@ -239,4 +239,290 @@ export interface SavedConnection {
   ssh?: SshSettings;
   sentinel?: SentinelSettings;
   lastUsedAt?: number;
+  /** RedisRust：连接分组与环境标签（本地元数据）。 */
+  group?: string;
+  envTag?: 'dev' | 'test' | 'prod' | 'none';
+  /** RedisRust：DB 别名（键为 DB 编号字符串）。 */
+  dbAliases?: Record<string, string>;
+}
+
+// ─── RedisRust 作用域化接口类型 ────────────────────────────────────────────────
+
+export interface Scope {
+  connectionId: string;
+  connectionEpoch: string;
+  db: number;
+}
+
+export interface DbCount {
+  db: number;
+  keys: number;
+  expires: number | null;
+}
+
+export interface DatabasesInfo {
+  current: number;
+  configured: number | null;
+  databasesKnown: boolean;
+  discovered: DbCount[];
+  cluster: boolean;
+  mode: string;
+  observedAt: string;
+}
+
+export interface InstanceOverview {
+  version: string;
+  mode: string;
+  role: string;
+  usedMemory: number;
+  usedMemoryRss: number;
+  maxMemory: number;
+  connectedClients: number;
+  uptimeSeconds: number;
+  dbSize: number;
+  nodes: number;
+  observedAt: string;
+}
+
+export interface SlowLogEntry {
+  id: number;
+  timestamp: number;
+  durationMicros: number;
+  argCount: number;
+  args: string[];
+}
+
+export interface Metric {
+  state: 'ok' | 'pending' | 'missing' | 'denied' | 'unsupported' | 'changed' | 'error';
+  value?: string;
+  reason?: string;
+}
+
+export interface KeyMeta {
+  keyB64: string;
+  displayName: string;
+  keyType: string | null;
+  nameBytes: string;
+  logical: Metric;
+  unit: string;
+  memoryBytes: Metric;
+  pttlMs: Metric;
+  observedAt: string;
+}
+
+export interface BrowseKey {
+  keyB64: string;
+  displayName: string;
+  keyType: string;
+}
+
+export interface BrowseResult {
+  cursor: string;
+  keys: BrowseKey[];
+  scanned: number;
+  exhausted: boolean;
+}
+
+export interface ArrayItem {
+  index: number;
+  value: string;
+}
+
+export type ScopedKeyValueData =
+  | { type: 'String'; data: string }
+  | { type: 'Hash'; data: HashField[] }
+  | { type: 'List'; data: string[] }
+  | { type: 'Set'; data: string[] }
+  | { type: 'ZSet'; data: ZSetMember[] }
+  | { type: 'Stream'; data: StreamData }
+  | { type: 'Array'; data: ArrayItem[] }
+  | { type: 'Unknown'; data: string };
+
+export interface ScopedKeyDetail {
+  keyB64: string;
+  displayName: string;
+  keyType: string;
+  pttlMs: string;
+  nameBytes: number;
+  memoryBytes: number | null;
+  logicalValue: string | null;
+  unit: string;
+  size: number;
+  truncated: boolean;
+  value: ScopedKeyValueData;
+  observedAt: string;
+  note: string | null;
+}
+
+// ─── 内容搜索 ────────────────────────────────────────────────────────────────
+
+export interface ContentRow {
+  index?: number;
+  id?: string;
+  field?: string;
+  value?: string;
+  member?: string;
+  score?: string;
+  fields?: [string, string][];
+}
+
+export interface ContentRequest {
+  connectionId: string;
+  connectionEpoch: string;
+  db: number;
+  tabId: string;
+  generation: number;
+  keyB64: string;
+  kind: string;
+  mode: 'text' | 'regex' | 'json';
+  query: string;
+  minId?: string;
+  maxId?: string;
+  globPattern?: string;
+  scanPrefix?: string;
+}
+
+export interface ContentBatch {
+  seq: number;
+  rows: ContentRow[];
+  scanned: number;
+  exhausted: boolean;
+  serverPrefilter: boolean;
+  unchecked: number;
+}
+
+// ─── 内存分析 ────────────────────────────────────────────────────────────────
+
+export interface AnalysisRequest {
+  connectionId: string;
+  connectionEpoch: string;
+  dbs: number[];
+  mode: 'memory' | 'full';
+  pattern: string;
+  commandsPerSecond: number;
+  topN: number;
+  samples: number;
+  delimiter: string;
+  maxDepth: number;
+  groupIds: boolean;
+  persistIndex: boolean;
+  latencyThresholdMs?: number;
+  memoryBudgetBytes?: number;
+}
+
+export interface TypeStat {
+  key_type: string;
+  keys: number;
+  bytes: number;
+}
+
+export interface TreeNode {
+  name: string;
+  prefix: string;
+  pattern: string | null;
+  kind: 'prefix' | 'keys' | 'other';
+  keys: number;
+  bytes: number;
+  no_ttl: number;
+  types: TypeStat[];
+  children: TreeNode[];
+}
+
+export interface BigKey {
+  key: string;
+  keyB64: string;
+  bytes: number;
+  keyType: string;
+  noTtl: boolean;
+  node: string;
+}
+
+export interface DbReport {
+  db: number;
+  state: string;
+  scanned: number;
+  unique: number;
+  measured: number;
+  vanished: number;
+  failed: number;
+  bytes: number;
+  totalAtStart: number | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+  elapsedMs: number;
+  rate: number;
+  memoryComplete: boolean;
+  countComplete: boolean;
+  detailComplete: boolean;
+  tree: TreeNode | null;
+  topKeys: BigKey[];
+  errors: string[];
+  indexAvailable: boolean;
+  note: string | null;
+}
+
+export interface AnalysisProgress {
+  jobId: number;
+  seq: number;
+  db: number;
+  scanned: number;
+  unique: number;
+  measured: number;
+  vanished: number;
+  failed: number;
+  bytes: number;
+  state: string;
+  elapsedMs: number;
+  rate: number;
+  totalAtStart: number | null;
+  queue: number[];
+  currentDb: number | null;
+  note: string | null;
+  done: boolean;
+  error: string | null;
+}
+
+export interface AnalysisSnapshot {
+  jobId: number;
+  state: string;
+  mode: string;
+  connectionId: string;
+  dbs: DbReport[];
+  queue: number[];
+  currentDb: number | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+  error: string | null;
+}
+
+export interface DetailRow {
+  keyB64: string;
+  displayName: string;
+  keyType: string;
+  noTtl: boolean;
+  pttlMs: string;
+  logical: string;
+  unit: string;
+  memoryBytes: string;
+}
+
+export interface DetailPage {
+  rows: DetailRow[];
+  nextToken: string | null;
+  totalMatched: number;
+  totalBytes: number;
+}
+
+export interface ExportResult {
+  path: string;
+  rows: number;
+}
+
+export interface SavedWorkspaceTab {
+  id: string;
+  kind: string;
+  connectionId?: string;
+  db?: number;
+  title?: string;
+  pinned?: boolean;
 }

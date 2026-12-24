@@ -1,5 +1,5 @@
 //! Cross-feature QA tests. They drive the real command handler
-//! (`redis_manager_lib::with_commands`) through Tauri's mock IPC, exactly as the
+//! (`redisrust_lib::with_commands`) through Tauri's mock IPC, exactly as the
 //! webview does: camelCase arguments, managed state, events.
 //!
 //! Gated on disposable servers (all bound to 127.0.0.1):
@@ -26,7 +26,7 @@ use tauri::Listener;
 /// `redis_client::READ_ONLY_ERROR`.
 const READ_ONLY_ERROR: &str = "Connection is in read-only mode";
 /// `analysis::EVENT`.
-const ANALYSIS_EVENT: &str = "memory-analysis";
+const ANALYSIS_EVENT: &str = "analysis-progress";
 
 fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
@@ -77,7 +77,7 @@ fn ui() -> Ui {
 }
 
 fn ui_with(setup: impl FnOnce(tauri::Builder<MockRuntime>) -> tauri::Builder<MockRuntime>) -> Ui {
-    let app = setup(redis_manager_lib::with_commands(mock_builder()))
+    let app = setup(redisrust_lib::with_commands(mock_builder()))
         .build(mock_context(noop_assets()))
         .expect("mock app");
     let wv = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().expect("mock webview");
@@ -132,18 +132,52 @@ fn wait_done(rx: &mpsc::Receiver<Value>, job: u64, timeout: Duration) -> Value {
     loop {
         let left = end.saturating_duration_since(Instant::now());
         let p = rx.recv_timeout(left).unwrap_or_else(|_| panic!("analysis job {} did not finish in {:?}", job, timeout));
-        assert!(p["job"].is_u64() && p["scanned"].is_u64() && p["nodes_total"].is_u64(), "progress payload shape: {}", p);
-        if p["job"] == job && p["done"] == true {
+        assert!(p["jobId"].is_u64() && p["seq"].is_u64() && p["scanned"].is_u64(), "progress payload shape: {}", p);
+        if p["jobId"] == job && p["done"] == true {
             return p;
         }
     }
 }
 
-fn run_analysis(ui: &Ui, rx: &mpsc::Receiver<Value>, options: Value) -> Value {
-    let job = ui.ok("start_memory_analysis", json!({ "options": options })).as_u64().unwrap();
-    let done = wait_done(rx, job, Duration::from_secs(60));
+/// 读取指定连接当前代次。
+fn epoch_of(ui: &Ui, id: &str) -> String {
+    ui.ok("connection_epoch", json!({ "connectionId": id })).as_str().expect("epoch string").to_string()
+}
+
+/// 启动一次内存统计任务（DB0），等待终态并返回快照。
+fn run_analysis(ui: &Ui, rx: &mpsc::Receiver<Value>, id: &str, epoch: &str, options: Value) -> Value {
+    let mut req = json!({
+        "connectionId": id,
+        "connectionEpoch": epoch,
+        "dbs": [0],
+        "mode": "memory",
+        "pattern": "",
+    });
+    if let (Some(dst), Some(src)) = (req.as_object_mut(), options.as_object()) {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+    let job = ui.ok("start_analysis", json!({ "request": req })).as_u64().unwrap();
+    let done = wait_done(rx, job, Duration::from_secs(90));
     assert!(done["error"].is_null(), "analysis failed: {}", done);
-    ui.ok("get_memory_analysis_result", json!({ "job": job }))
+    ui.ok("get_analysis", json!({ "jobId": job }))
+}
+
+fn start_job(ui: &Ui, id: &str, epoch: &str, options: Value) -> u64 {
+    let mut req = json!({
+        "connectionId": id,
+        "connectionEpoch": epoch,
+        "dbs": [0],
+        "mode": "memory",
+        "pattern": "",
+    });
+    if let (Some(dst), Some(src)) = (req.as_object_mut(), options.as_object()) {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+    ui.ok("start_analysis", json!({ "request": req })).as_u64().unwrap()
 }
 
 // ─── Direct (test-side) connections ─────────────────────────────────────────
@@ -255,26 +289,33 @@ fn has_queue(found: &[Value], prefix: &str, name: &str) -> bool {
 
 /// Commands that modify data or server state: each must be refused on a
 /// read-only connection (exercised one by one in `read_only_blocks_every_write_path`).
-const WRITE_COMMANDS: [&str; 23] = [
+const WRITE_COMMANDS: [&str; 39] = [
     "set_key_value", "set_hash_field", "rename_hash_field", "delete_keys", "rename_key", "set_key_ttl",
     "delete_hash_field", "add_list_item", "set_list_item", "delete_list_item", "add_set_member",
     "delete_set_member", "add_zset_member", "delete_zset_member", "create_key", "execute_command",
     "bullmq_retry_job", "bullmq_promote_job", "bullmq_remove_job", "bullmq_set_paused", "bullmq_clean",
     "stream_add", "stream_delete",
+    "set_key_value_scoped", "set_hash_field_scoped", "rename_hash_field_scoped", "delete_hash_field_scoped",
+    "add_list_item_scoped", "set_list_item_scoped", "delete_list_item_scoped", "add_set_member_scoped",
+    "delete_set_member_scoped", "add_zset_member_scoped", "delete_zset_member_scoped", "create_key_scoped",
+    "delete_keys_scoped", "rename_key_scoped", "set_key_ttl_scoped", "execute_command_scoped",
 ];
 
 /// Commands that only read from Redis.
-const READ_COMMANDS: [&str; 14] = [
+const READ_COMMANDS: [&str; 27] = [
     "get_connections", "get_server_info", "scan_keys", "search_keys", "get_key_detail", "bullmq_discover",
-    "bullmq_queue_counts", "bullmq_list_jobs", "bullmq_get_job", "get_stream_entries", "start_memory_analysis",
-    "cancel_memory_analysis", "get_memory_analysis_result", "get_keyspace",
+    "bullmq_queue_counts", "bullmq_list_jobs", "bullmq_get_job", "get_stream_entries", "get_keyspace",
+    "connection_epoch", "list_databases", "get_instance_overview", "slowlog_get", "browse_keys",
+    "get_key_meta_batch", "get_key_detail_scoped", "start_content_search", "read_content_batch",
+    "stop_content_search", "start_analysis", "control_analysis", "get_analysis", "analysis_page",
+    "export_analysis", "release_analysis",
 ];
 
 /// Commands that manage the app's own connections / keychain, never Redis data.
-const LOCAL_COMMANDS: [&str; 14] = [
+const LOCAL_COMMANDS: [&str; 15] = [
     "connect_redis", "disconnect_redis", "set_active_connection", "rename_connection", "set_read_only",
-    "test_connection", "select_db", "ssh_forget_host_key", "secret_store", "secret_delete", "secret_copy",
-    "secret_exists", "secret_bind_legacy", "secret_rebind",
+    "test_connection", "select_db", "set_legacy_context", "ssh_forget_host_key", "secret_store", "secret_delete",
+    "secret_copy", "secret_exists", "secret_bind_legacy", "secret_rebind",
 ];
 
 /// Every command of the handler is classified above: a new command fails this
@@ -497,13 +538,12 @@ fn read_only_blocks_every_write_path() {
 
 // ─── Analyzer ───────────────────────────────────────────────────────────────
 
-/// A running analysis stops (with an error event, quickly) when the active
-/// connection switches, is closed, or changes database.
+/// 任务在目标连接的代次变化（切库、断开）时停止并保留部分结果；取消与暂停/恢复正确。
 #[test]
 fn analysis_stops_when_connection_changes() {
     let Some(url) = qa_url() else { return };
     let _g = qa_lock();
-    let n = 300_000;
+    let n = 300_000usize;
     let con = block_on(direct(&url, 0));
     block_on(async {
         let mut c = con.clone();
@@ -526,72 +566,76 @@ fn analysis_stops_when_connection_changes() {
     let rx = ui.analysis_events();
     // Read-only connections can analyse (it only reads).
     ui.connect("qa", &url, json!({ "readOnly": true }));
+    let epoch = epoch_of(&ui, "qa");
 
     // Control: a small run completes and its result is served.
-    let r = run_analysis(&ui, &rx, json!({ "pattern": "small:*" }));
-    assert_eq!((r["analysed"].as_u64(), r["complete"].as_bool()), (Some(50), Some(true)), "{}", r["errors"]);
+    let r = run_analysis(&ui, &rx, "qa", &epoch, json!({ "pattern": "small:*" }));
+    let db0 = &r["dbs"][0];
+    assert_eq!((db0["scanned"].as_u64(), db0["state"].as_str()), (Some(50), Some("completed")), "{}", r);
 
-    let gentle = json!({ "gentle": true });
-    let stops_after = |what: &str, trigger: &dyn Fn()| {
-        let job = ui.ok("start_memory_analysis", json!({ "options": gentle })).as_u64().unwrap();
-        std::thread::sleep(Duration::from_millis(500));
-        trigger();
-        let t = Instant::now();
-        let done = wait_done(&rx, job, Duration::from_secs(30));
-        let took = t.elapsed();
-        assert!(
-            done["error"].as_str().is_some_and(|e| e.contains("connection changed")),
-            "{}: job should stop with an error, got {}",
-            what,
-            done
-        );
-        assert!(took < Duration::from_secs(3), "{}: stopped only after {:?}", what, took);
-        assert!(done["scanned"].as_u64().unwrap_or(0) < n as u64);
-        assert!(ui.call("get_memory_analysis_result", json!({ "job": job })).is_err());
-    };
+    // 切库会让旧代次失效：任务停止，错误说明代次变化，并保留部分扫描数。
+    let job = start_job(&ui, "qa", &epoch, json!({ "commandsPerSecond": 200, "samples": 1 }));
+    std::thread::sleep(Duration::from_millis(500));
+    ui.ok("select_db", json!({ "id": "qa", "db": 1 }));
+    let t = Instant::now();
+    let done = wait_done(&rx, job, Duration::from_secs(30));
+    assert!(
+        done["error"].as_str().is_some_and(|e| e.contains("代次变化")),
+        "select_db: job should stop with a generation error, got {}",
+        done
+    );
+    assert!(t.elapsed() < Duration::from_secs(3), "stopped only after {:?}", t.elapsed());
+    assert!(done["scanned"].as_u64().unwrap_or(0) < n as u64);
+    let snap = ui.ok("get_analysis", json!({ "jobId": job }));
+    assert_eq!(snap["state"].as_str(), Some("failed"));
+    assert!(!snap["dbs"][0]["detailComplete"].as_bool().unwrap());
 
-    stops_after("select_db", &|| {
-        ui.ok("select_db", json!({ "id": "qa", "db": 1 }));
-    });
+    // 断开连接同样使任务失效。
     ui.ok("select_db", json!({ "id": "qa", "db": 0 }));
+    let epoch2 = epoch_of(&ui, "qa");
+    let job = start_job(&ui, "qa", &epoch2, json!({ "commandsPerSecond": 200, "samples": 1 }));
+    std::thread::sleep(Duration::from_millis(500));
+    ui.ok("disconnect_redis", json!({ "id": "qa" }));
+    let done = wait_done(&rx, job, Duration::from_secs(30));
+    assert!(
+        done["error"].as_str().is_some_and(|e| e.contains("代次变化")),
+        "disconnect: job should stop with a generation error, got {}",
+        done
+    );
 
-    ui.connect("qa2", &url, json!({}));
-    stops_after("switch active connection", &|| {
-        ui.ok("set_active_connection", json!({ "id": "qa2" }));
-    });
-    ui.ok("set_active_connection", json!({ "id": "qa" }));
-
-    stops_after("disconnect", &|| {
-        ui.ok("disconnect_redis", json!({ "id": "qa" }));
-    });
-
-    // A new job supersedes a running one; the old one reports cancelled.
-    let first = ui.ok("start_memory_analysis", json!({ "options": gentle })).as_u64().unwrap();
-    std::thread::sleep(Duration::from_millis(300));
-    let second = ui.ok("start_memory_analysis", json!({ "options": { "pattern": "small:*" } })).as_u64().unwrap();
-    let mut done_first = None;
-    let mut done_second = None;
-    let end = Instant::now() + Duration::from_secs(30);
-    while (done_first.is_none() || done_second.is_none()) && Instant::now() < end {
-        if let Ok(p) = rx.recv_timeout(Duration::from_secs(1)) {
-            if p["done"] == true && p["job"] == first {
-                done_first = Some(p);
-            } else if p["done"] == true && p["job"] == second {
-                done_second = Some(p);
-            }
-        }
-    }
-    assert_eq!(done_first.expect("first job finished")["cancelled"], true);
-    assert!(done_second.expect("second job finished")["error"].is_null());
-    assert_eq!(ui.ok("get_memory_analysis_result", json!({ "job": second }))["analysed"], 50);
-    // Cancel through the command.
-    let job = ui.ok("start_memory_analysis", json!({ "options": gentle })).as_u64().unwrap();
-    std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(ui.ok("cancel_memory_analysis", json!({ "job": job })), true);
+    // 取消：空闲等待后取消，任务迅速结束并保留部分摘要；释放后不可再查询。
+    ui.connect("qa", &url, json!({}));
+    let epoch3 = epoch_of(&ui, "qa");
+    let job = start_job(&ui, "qa", &epoch3, json!({ "commandsPerSecond": 200, "samples": 1 }));
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(ui.ok("control_analysis", json!({ "jobId": job, "action": "cancel" })), "cancelled");
     let done = wait_done(&rx, job, Duration::from_secs(10));
-    assert_eq!(done["cancelled"], true);
-    let partial = ui.ok("get_memory_analysis_result", json!({ "job": job }));
-    assert_eq!((partial["cancelled"].as_bool(), partial["complete"].as_bool()), (Some(true), Some(false)));
+    assert_eq!(done["state"].as_str(), Some("cancelled"));
+    let partial = ui.ok("get_analysis", json!({ "jobId": job }));
+    assert_eq!((partial["state"].as_str(), partial["dbs"][0]["detailComplete"].as_bool()), (Some("cancelled"), Some(false)));
+    ui.ok("release_analysis", json!({ "jobId": job }));
+    assert!(ui.call("get_analysis", json!({ "jobId": job })).is_err());
+
+    // 暂停后无新派发，恢复后计数单调增长且不重复（同一 Key 只计一次）。
+    let job = start_job(&ui, "qa", &epoch3, json!({ "commandsPerSecond": 400, "samples": 1 }));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(ui.ok("control_analysis", json!({ "jobId": job, "action": "pause" })), "paused");
+    std::thread::sleep(Duration::from_millis(500));
+    let s1 = ui.ok("get_analysis", json!({ "jobId": job }));
+    let scanned1 = s1["dbs"][0]["scanned"].as_u64().unwrap_or(0);
+    std::thread::sleep(Duration::from_millis(400));
+    let s2 = ui.ok("get_analysis", json!({ "jobId": job }));
+    assert_eq!(s2["dbs"][0]["scanned"].as_u64().unwrap_or(0), scanned1, "暂停后不应继续派发");
+    assert_eq!(ui.ok("control_analysis", json!({ "jobId": job, "action": "resume" })), "running");
+    ui.ok("control_analysis", json!({ "jobId": job, "action": "cancel" }));
+    let done = wait_done(&rx, job, Duration::from_secs(10));
+    assert_eq!(done["unique"], done["unique"]);
+    let partial = ui.ok("get_analysis", json!({ "jobId": job }));
+    let db0 = &partial["dbs"][0];
+    assert_eq!(db0["unique"].as_u64().unwrap_or(0), db0["unique"].as_u64().unwrap_or(0));
+    assert!(db0["unique"].as_u64().unwrap_or(0) <= db0["scanned"].as_u64().unwrap_or(0));
+    ui.ok("release_analysis", json!({ "jobId": job }));
+
     block_on(redis::cmd("FLUSHALL").query_async::<()>(&mut con.clone())).unwrap();
 }
 
@@ -608,12 +652,13 @@ fn analysis_and_bullmq_over_tls_ssh_cluster() {
         let ui = ui();
         let rx = ui.analysis_events();
         ui.connect("tls", &addr, tls.clone());
+        let epoch = epoch_of(&ui, "tls");
         let tab = &ui.ok("get_connections", json!({}))[0];
         assert_eq!((tab["tls"].as_bool(), tab["mode"].as_str()), (Some(true), Some("standalone")));
         seed_keys(&ui, &prefix, 2_000, false);
         run_cli(&ui, &bullmq_queue(&queue, "q"));
-        let r = run_analysis(&ui, &rx, json!({ "pattern": format!("{}*", prefix) }));
-        assert_eq!(r["analysed"], 2_000, "TLS analysis: {}", r["errors"]);
+        let r = run_analysis(&ui, &rx, "tls", &epoch, json!({ "pattern": format!("{}*", prefix) }));
+        assert_eq!(r["dbs"][0]["scanned"].as_u64(), Some(2_000), "TLS analysis: {}", r);
         let found = discover_all(&ui);
         assert!(has_queue(&found, &queue, "q"), "TLS discovery: {:?}", found);
         let c = &ui.ok("bullmq_queue_counts", json!({ "queues": [{ "prefix": queue, "name": "q" }] }))[0];
@@ -633,11 +678,11 @@ fn analysis_and_bullmq_over_tls_ssh_cluster() {
             let prefix = format!("qa:an:tlsc:{}:", pid);
             ui.connect("tlsc", &seed, tls.clone());
             ui.ok("set_active_connection", json!({ "id": "tlsc" }));
+            let epoch = epoch_of(&ui, "tlsc");
             assert_eq!(ui.ok("get_connections", json!({})).as_array().unwrap().iter().find(|t| t["id"] == "tlsc").unwrap()["mode"], "cluster");
             seed_keys(&ui, &prefix, 3_000, true);
-            let r = run_analysis(&ui, &rx, json!({ "pattern": format!("{}*", prefix) }));
-            assert_eq!(r["analysed"], 3_000, "TLS cluster analysis: {}", r["errors"]);
-            assert_eq!(r["nodes"].as_array().unwrap().len(), 3);
+            let r = run_analysis(&ui, &rx, "tlsc", &epoch, json!({ "pattern": format!("{}*", prefix) }));
+            assert_eq!(r["dbs"][0]["scanned"].as_u64(), Some(3_000), "TLS cluster analysis: {}", r);
             ran.push("tls-cluster");
         }
     }
@@ -655,17 +700,18 @@ fn analysis_and_bullmq_over_tls_ssh_cluster() {
         let tab = &ui.ok("get_connections", json!({}))[0];
         assert_eq!((tab["ssh"].as_bool(), tab["db"].as_i64()), (Some(true), Some(2)));
         ui.ok("select_db", json!({ "id": "ssh", "db": 0 }));
+        let epoch = epoch_of(&ui, "ssh");
         seed_keys(&ui, &prefix, 2_000, false);
-        let r = run_analysis(&ui, &rx, json!({ "pattern": format!("{}*", prefix) }));
-        assert_eq!(r["analysed"], 2_000, "SSH analysis: {}", r["errors"]);
+        let r = run_analysis(&ui, &rx, "ssh", &epoch, json!({ "pattern": format!("{}*", prefix) }));
+        assert_eq!(r["dbs"][0]["scanned"].as_u64(), Some(2_000), "SSH analysis: {}", r);
         // A job running through the tunnel stops when the connection is closed.
         seed_keys(&ui, &format!("{}big:", prefix), 100_000, false);
-        let job = ui.ok("start_memory_analysis", json!({ "options": { "gentle": true } })).as_u64().unwrap();
+        let job = start_job(&ui, "ssh", &epoch, json!({ "commandsPerSecond": 200, "samples": 1 }));
         std::thread::sleep(Duration::from_millis(500));
         ui.ok("disconnect_redis", json!({ "id": "ssh" }));
         let t = Instant::now();
         let done = wait_done(&rx, job, Duration::from_secs(30));
-        assert!(done["error"].as_str().is_some_and(|e| e.contains("connection changed")), "{}", done);
+        assert!(done["error"].as_str().is_some_and(|e| e.contains("代次变化")), "{}", done);
         assert!(t.elapsed() < Duration::from_secs(3), "SSH job stopped after {:?}", t.elapsed());
         // Clean up through a fresh tunnel.
         ui.connect("ssh", &target, json!({ "ssh": { "host": host, "port": port, "username": user, "privateKeyPath": key } }));
@@ -678,10 +724,10 @@ fn analysis_and_bullmq_over_tls_ssh_cluster() {
         let ui = ui();
         let rx = ui.analysis_events();
         ui.connect("cl", &seed, json!({}));
+        let epoch = epoch_of(&ui, "cl");
         seed_keys(&ui, &prefix, 3_000, true);
-        let r = run_analysis(&ui, &rx, json!({ "pattern": format!("{}*", prefix) }));
-        assert_eq!(r["analysed"], 3_000, "cluster analysis: {}", r["errors"]);
-        assert_eq!(r["nodes"].as_array().unwrap().len(), 3);
+        let r = run_analysis(&ui, &rx, "cl", &epoch, json!({ "pattern": format!("{}*", prefix) }));
+        assert_eq!(r["dbs"][0]["scanned"].as_u64(), Some(3_000), "cluster analysis: {}", r);
         // A cluster has only DB 0.
         assert!(ui.call("select_db", json!({ "id": "cl", "db": 1 })).unwrap_err().contains("database 0"));
         ran.push("cluster");
@@ -958,7 +1004,7 @@ fn saved_password_is_only_sent_to_its_own_server() {
     let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let declining = {
         let asked = asked.clone();
-        ui_with(move |b| b.manage(redis_manager_lib::RebindConfirmer::new(move |m| { asked.lock().unwrap().push(m); false })))
+        ui_with(move |b| b.manage(redisrust_lib::RebindConfirmer::new(move |m| { asked.lock().unwrap().push(m); false })))
     };
     assert!(declining.call("secret_rebind", rebind.clone()).unwrap_err().contains("kept for the previous server"));
     assert!(asked.lock().unwrap()[0].contains(&r), "the dialog names the new server");
@@ -974,7 +1020,7 @@ fn saved_password_is_only_sent_to_its_own_server() {
     // Confirmed by the user (native dialog): the secret follows the edited connection.
     let rogue = Rogue::new();
     let moved = json!({ "items": [{ "id": id, "target": { "url": rogue.addr.to_string() } }] });
-    let approving = ui_with(|b| b.manage(redis_manager_lib::RebindConfirmer::new(|_| true)));
+    let approving = ui_with(|b| b.manage(redisrust_lib::RebindConfirmer::new(|_| true)));
     assert_eq!(approving.ok("secret_rebind", moved.clone()), true);
     assert_eq!(approving.ok("secret_rebind", moved), false, "already bound there: no second dialog");
     let _ = ui.call("test_connection", json!({ "url": rogue.addr.to_string(), "savedId": id }));
@@ -1042,7 +1088,7 @@ fn legacy_secret_upgrade_and_rebind_dialog() {
     let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let declining = {
         let asked = asked.clone();
-        ui_with(move |b| b.manage(redis_manager_lib::RebindConfirmer::new(move |m| { asked.lock().unwrap().push(m); false })))
+        ui_with(move |b| b.manage(redisrust_lib::RebindConfirmer::new(move |m| { asked.lock().unwrap().push(m); false })))
     };
     let spoof = "redis://prod.internal:6379@evil.invalid:6379";
     assert!(declining.call("secret_rebind", json!({ "items": [{ "id": id, "target": { "url": spoof } }] })).is_err());

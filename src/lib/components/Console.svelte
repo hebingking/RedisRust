@@ -13,7 +13,7 @@
     conn: string;
   }
 
-  const HISTORY_KEY = 'redis-manager-cli-history';
+  const HISTORY_KEY = 'redisrust-cli-history';
   const DANGEROUS = /^(FLUSHALL|FLUSHDB|SHUTDOWN|DEBUG|KEYS|CONFIG\s+SET|CONFIG\s+RESETSTAT|SCRIPT\s+FLUSH|CLUSTER\s+(RESET|FAILOVER|FORGET)|REPLICAOF|SLAVEOF|MIGRATE|SWAPDB)\b/i;
 
   let inputValue = '';

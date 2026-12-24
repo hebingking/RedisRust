@@ -37,7 +37,7 @@ pub fn known_hosts_file() -> PathBuf {
     KNOWN_HOSTS_PATH
         .get()
         .cloned()
-        .unwrap_or_else(|| std::env::temp_dir().join("redis-manager-ssh_known_hosts.json"))
+        .unwrap_or_else(|| std::env::temp_dir().join("redisrust-ssh_known_hosts.json"))
 }
 
 pub fn host_id(host: &str, port: u16) -> String {

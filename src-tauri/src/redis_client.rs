@@ -1,6 +1,6 @@
 use crate::conn_options::{ConnectOptions, SentinelOptions, TlsMaterial, MAX_DB};
 use crate::ssh_tunnel::SshTunnel;
-use redis::aio::MultiplexedConnection;
+use redis::aio::{ConnectionLike, MultiplexedConnection};
 use redis::cluster::ClusterClient;
 use redis::cluster_async::ClusterConnection;
 use redis::{
@@ -9,6 +9,7 @@ use redis::{
 };
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -50,6 +51,15 @@ impl RedisConnection {
         }
     }
 
+    /// Run a pipeline and return raw replies (a single failing command does not
+    /// fail the whole batch). Requires every command to target one slot / node.
+    pub async fn packed(&self, pipe: &Pipeline, offset: usize, count: usize) -> RedisResult<Vec<redis::Value>> {
+        match self {
+            RedisConnection::Standalone(con) => con.clone().req_packed_commands(pipe, offset, count).await,
+            RedisConnection::Cluster { cluster, .. } => cluster.clone().req_packed_commands(pipe, offset, count).await,
+        }
+    }
+
     /// EVALSHA with automatic SCRIPT LOAD fallback.
     pub async fn invoke_script<T: FromRedisValue>(
         &self,
@@ -85,6 +95,8 @@ pub struct ConnectionEntry {
     pub read_only: bool,
     /// Selected logical database (always 0 for a cluster).
     pub db: i64,
+    /// 连接代次：连接、重连或切换 DB 时递增；绑定作用域的请求用它拒绝过期结果。
+    pub epoch: String,
     /// How nodes are reached (auth, TLS, SSH tunnel). Holding it keeps the tunnel alive.
     pub link: Link,
     /// Normalised options the connection was opened with (no secrets).
@@ -123,9 +135,30 @@ pub struct ExtraSecrets {
     pub sentinel: Option<String>,
 }
 
+/// 为分析任务打开一条独立探测连接（不共享复用连接，用于延迟监控）。
+pub async fn open_scope_probe(ctx: &ScopeCtx, db: i64) -> Result<MultiplexedConnection, String> {
+    let node = ctx.entry.master_nodes.first().cloned().unwrap_or_else(|| ctx.entry.url.clone());
+    let target_db = if ctx.entry.mode == "cluster" { 0 } else { db };
+    let link = Link { db: target_db, ..ctx.entry.link.clone() };
+    open_multiplexed(&node, &link).await
+}
+
+/// 某个作用域（连接 + 代次 + DB）下复用的专用连接，不共享 TCP 句柄，也不依赖 active_id。
+#[derive(Clone)]
+pub struct ScopeCtx {
+    pub entry: ConnectionEntry,
+    pub conn: RedisConnection,
+    /// (节点地址, 连接)：单机为 1 个，Cluster 为主节点列表。
+    pub masters: Vec<(String, MultiplexedConnection)>,
+}
+
+type ScopeKey = (String, String, i64);
+
 pub struct RedisState {
     pub connections: Arc<Mutex<HashMap<String, ConnectionEntry>>>,
     pub active_id: Arc<Mutex<Option<String>>>,
+    next_epoch: AtomicU64,
+    pub(crate) scoped: ScopedCache,
 }
 
 fn conn_config() -> AsyncConnectionConfig {
@@ -234,6 +267,37 @@ async fn open_multiplexed(host: &str, link: &Link) -> Result<MultiplexedConnecti
         (Some(local), Some(tls)) if !tls.insecure => {
             let (server, _) = split_host_port(host)?;
             tls_over_forward(local, &server, tls, link).await
+        }
+        // 明文直连（含 SSH 本地转发）自行建立 TCP 流后再交给 redis-rs 握手：
+        // redis-rs 的 Client::get_multiplexed_async_connection 在部分云 Redis 代理
+        // （如阿里云）上会在初始化阶段被对端断开，报
+        // "Multiplexed connection driver unexpectedly terminated - IoError"；
+        // 同样的字节用显式 TcpStream 建连则正常。顺带获得明确的连接超时。
+        (via, None) => {
+            let info = node_info(host, link, via, link.db)?;
+            let (server, port) = split_host_port(host)?;
+            (async {
+                let tcp = tokio::time::timeout(CONNECT_TIMEOUT, async {
+                    match via {
+                        Some(local) => tokio::net::TcpStream::connect(local).await,
+                        None => tokio::net::TcpStream::connect((server.as_str(), port)).await,
+                    }
+                })
+                .await
+                .map_err(|_| "connection timed out".to_string())?
+                .map_err(|e| e.to_string())?;
+                let _ = tcp.set_nodelay(true);
+                let (con, driver) = tokio::time::timeout(
+                    CONNECT_TIMEOUT,
+                    MultiplexedConnection::new_with_response_timeout(&info.redis, tcp, Some(RESPONSE_TIMEOUT)),
+                )
+                .await
+                .map_err(|_| "connection timed out during handshake".to_string())?
+                .map_err(|e| e.to_string())?;
+                tokio::spawn(driver);
+                Ok::<_, String>(con)
+            })
+            .await
         }
         _ => {
             let client = make_client(node_info(host, link, via, link.db)?, link)?;
@@ -522,7 +586,19 @@ impl RedisState {
         Self {
             connections: Arc::new(Mutex::new(HashMap::new())),
             active_id: Arc::new(Mutex::new(None)),
+            next_epoch: AtomicU64::new(1),
+            scoped: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    fn bump_epoch(&self) -> String {
+        let n = self.next_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        format!("{}", n)
+    }
+
+    async fn drop_scoped(&self, id: &str) {
+        let mut guard = self.scoped.lock().await;
+        guard.retain(|(cid, _, _), _| cid != id);
     }
 
     /// Opens (or re-opens, if `id` already exists) a plain connection and makes it active.
@@ -547,6 +623,7 @@ impl RedisState {
     ) -> Result<String, String> {
         let opened = open_connection(url, auth, opts, secrets).await?;
         let mode = opened.mode.clone();
+        self.drop_scoped(id).await;
         let entry = ConnectionEntry {
             connection: opened.connection,
             url: url.to_string(),
@@ -556,6 +633,7 @@ impl RedisState {
             seed_hosts: opened.seed_hosts,
             read_only: opened.options.read_only,
             db: opened.db,
+            epoch: self.bump_epoch(),
             link: opened.link,
             options: opened.options,
         };
@@ -590,16 +668,47 @@ impl RedisState {
         let node = entry.master_nodes.first().cloned().unwrap_or_else(|| entry.url.clone());
         let link = Link { db, ..entry.link.clone() };
         let con = open_multiplexed(&node, &link).await?;
+        self.drop_scoped(id).await;
+        let epoch = self.bump_epoch();
         let mut conns = self.connections.lock().await;
         let e = conns.get_mut(id).ok_or_else(|| "Connection was closed".to_string())?;
         e.connection = RedisConnection::Standalone(con);
         e.db = db;
+        e.epoch = epoch;
         e.link = link;
         e.options.db = db;
         Ok(())
     }
 
+    /// 为旧版功能（BullMQ 队列面板）设置活动连接与 DB，不递增作用域代次。
+    pub async fn set_legacy_context(&self, id: &str, db: i64) -> Result<(), String> {
+        if !(0..=MAX_DB).contains(&db) {
+            return Err(format!("Database index must be between 0 and {}", MAX_DB));
+        }
+        let entry = {
+            let conns = self.connections.lock().await;
+            conns.get(id).cloned().ok_or_else(|| "连接未打开".to_string())?
+        };
+        if matches!(entry.connection, RedisConnection::Cluster { .. }) && db != 0 {
+            return Err("Redis Cluster 仅支持 DB0".to_string());
+        }
+        if entry.db != db && !matches!(entry.connection, RedisConnection::Cluster { .. }) {
+            let node = entry.master_nodes.first().cloned().unwrap_or_else(|| entry.url.clone());
+            let link = Link { db, ..entry.link.clone() };
+            let con = open_multiplexed(&node, &link).await?;
+            let mut conns = self.connections.lock().await;
+            if let Some(e) = conns.get_mut(id) {
+                e.connection = RedisConnection::Standalone(con);
+                e.db = db;
+                e.link = link;
+                e.options.db = db;
+            }
+        }
+        self.set_active(id).await
+    }
+
     pub async fn disconnect(&self, id: &str) -> Result<(), String> {
+        self.drop_scoped(id).await;
         let mut conns = self.connections.lock().await;
         conns.remove(id);
         let mut active = self.active_id.lock().await;
@@ -713,6 +822,21 @@ impl RedisState {
         }
     }
 
+    /// 校验作用域（连接存在且代次一致），返回该作用域的专用连接（按需打开并缓存）。
+    pub async fn resolve_scope(&self, connection_id: &str, connection_epoch: &str, db: i64) -> Result<ScopeCtx, String> {
+        resolve_scoped_parts(&self.connections, &self.scoped, connection_id, connection_epoch, db).await
+    }
+
+    /// 写操作的作用域解析：额外检查连接当前是否为只读模式。
+    pub async fn resolve_writable_scope(&self, connection_id: &str, connection_epoch: &str, db: i64) -> Result<ScopeCtx, String> {
+        let ctx = self.resolve_scope(connection_id, connection_epoch, db).await?;
+        let ro = self.connections.lock().await.get(connection_id).map(|e| e.read_only).unwrap_or(true);
+        if ro {
+            return Err(READ_ONLY_ERROR.to_string());
+        }
+        Ok(ctx)
+    }
+
     pub async fn invalidate_master_connections(&self) {
         if let Ok(entry) = self.get_active_entry().await {
             if let RedisConnection::Cluster { masters, .. } = &entry.connection {
@@ -727,6 +851,89 @@ impl RedisState {
         let active = self.active_id.lock().await.clone().unwrap_or_default();
         conns.iter().map(|(id, e)| (id.clone(), e.clone(), *id == active)).collect()
     }
+}
+
+pub(crate) type ScopedCache = Arc<Mutex<HashMap<ScopeKey, (RedisConnection, Vec<(String, MultiplexedConnection)>)>>>;
+
+async fn master_connections_for(entry: &ConnectionEntry) -> Result<Vec<(String, MultiplexedConnection)>, String> {
+    match &entry.connection {
+        RedisConnection::Standalone(con) => {
+            let node = entry.master_nodes.first().cloned().unwrap_or_else(|| entry.url.clone());
+            Ok(vec![(node, con.clone())])
+        }
+        RedisConnection::Cluster { masters, .. } => {
+            let mut guard = masters.lock().await;
+            if !guard.is_empty() {
+                return Ok(guard.clone());
+            }
+            let connect_all = |nodes: Vec<String>| {
+                let seeds = entry.seed_hosts.clone();
+                let link = entry.link.clone();
+                futures::future::join_all(nodes.into_iter().map(move |n| {
+                    let seeds = seeds.clone();
+                    let link = link.clone();
+                    async move { connect_master_node(&n, &seeds, &link).await.ok().map(|c| (n, c)) }
+                }))
+            };
+            let mut conns: Vec<_> = connect_all(entry.master_nodes.clone()).await.into_iter().flatten().collect();
+            if conns.is_empty() {
+                let seeds: Vec<String> = split_urls(&entry.url).into_iter().map(String::from).collect();
+                conns = connect_all(seeds).await.into_iter().flatten().collect();
+            }
+            if conns.is_empty() {
+                return Err("Failed to connect to any cluster master node".to_string());
+            }
+            *guard = conns.clone();
+            Ok(conns)
+        }
+    }
+}
+
+/// 不依赖 `RedisState` 引用的作用域解析，可在后台任务中安全使用。
+pub(crate) async fn resolve_scoped_parts(
+    connections: &Arc<Mutex<HashMap<String, ConnectionEntry>>>,
+    scoped: &ScopedCache,
+    connection_id: &str,
+    connection_epoch: &str,
+    db: i64,
+) -> Result<ScopeCtx, String> {
+    if !(0..=MAX_DB).contains(&db) {
+        return Err(format!("Database index must be between 0 and {}", MAX_DB));
+    }
+    let entry = {
+        let conns = connections.lock().await;
+        let e = conns.get(connection_id).cloned().ok_or_else(|| "连接已关闭或已重连，请刷新页面后重试".to_string())?;
+        if e.epoch != connection_epoch {
+            return Err("连接代次已变化（已重连或切换 DB），请刷新后重试".to_string());
+        }
+        e
+    };
+    let is_cluster = matches!(entry.connection, RedisConnection::Cluster { .. });
+    if is_cluster && db != 0 {
+        return Err("Redis Cluster 仅支持 DB0".to_string());
+    }
+    let key: ScopeKey = (connection_id.to_string(), connection_epoch.to_string(), db);
+    if let Some((conn, masters)) = scoped.lock().await.get(&key).cloned() {
+        return Ok(ScopeCtx { entry, conn, masters });
+    }
+    let (conn, masters) = if is_cluster {
+        let masters = master_connections_for(&entry).await?;
+        (entry.connection.clone(), masters)
+    } else {
+        let node = entry.master_nodes.first().cloned().unwrap_or_else(|| entry.url.clone());
+        let link = Link { db, ..entry.link.clone() };
+        let con = open_multiplexed(&node, &link).await?;
+        let rc = RedisConnection::Standalone(con.clone());
+        (rc, vec![(node, con)])
+    };
+    {
+        let valid = connections.lock().await.get(connection_id).is_some_and(|e| e.epoch == connection_epoch);
+        if !valid {
+            return Err("连接已关闭或已重连，请刷新页面后重试".to_string());
+        }
+        scoped.lock().await.insert(key, (conn.clone(), masters.clone()));
+    }
+    Ok(ScopeCtx { entry, conn, masters })
 }
 
 fn cluster_conn(cluster: ClusterConnection) -> RedisConnection {
@@ -1309,3 +1516,4 @@ mod tests {
         }
     }
 }
+
