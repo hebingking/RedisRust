@@ -62,22 +62,23 @@ async fn saved_secrets(
     typed: [Option<String>; 3],
 ) -> Result<SavedSecrets, String> {
     let [password, ssh, sentinel] = typed.map(|t| t.filter(|s| !s.is_empty()));
-    let pick = |typed: Option<String>, used: bool, key: Option<String>| {
+    let pick = |typed: Option<String>, key: Option<String>| {
         let target = target.clone();
         async move {
-            match (typed, used, key) {
-                (Some(s), true, _) => Ok(Some(s)),
-                (None, true, Some(k)) => secrets::read_for_async(k, target).await,
-                _ => Ok::<_, String>(None),
+            match (typed, key) {
+                (None, Some(k)) => secrets::read_for_async(k, target).await,
+                (value, _) => Ok::<_, String>(value),
             }
         }
     };
     let o = &target.options;
     Ok(SavedSecrets {
-        password: pick(password, use_saved_password, saved_id.map(String::from)).await?,
+        // useSavedPassword only authorizes a keychain lookup. A password typed
+        // into the form is independent of that flag, including for Test.
+        password: pick(password, saved_id.filter(|_| use_saved_password).map(String::from)).await?,
         extra: ExtraSecrets {
-            ssh: pick(ssh, o.ssh.is_some(), saved_id.map(ssh_secret_id)).await?,
-            sentinel: pick(sentinel, o.sentinel.is_some(), saved_id.map(sentinel_secret_id)).await?,
+            ssh: if o.ssh.is_some() { pick(ssh, saved_id.map(ssh_secret_id)).await? } else { None },
+            sentinel: if o.sentinel.is_some() { pick(sentinel, saved_id.map(sentinel_secret_id)).await? } else { None },
         },
     })
 }
@@ -98,8 +99,7 @@ pub async fn connect_redis(
     let options = options.unwrap_or_default();
     let target = SecretTarget { url: url.clone(), username: username.clone(), options: options.clone() };
     // 表单里输入了密码就直接使用；只有未输入且勾选了“使用已保存密码”时才读取钥匙串。
-    let use_secret = password.is_some() || use_saved_password.unwrap_or(false);
-    let saved = saved_secrets(&target, Some(&id), use_secret, [password, None, None]).await?;
+    let saved = saved_secrets(&target, Some(&id), use_saved_password.unwrap_or(false), [password, None, None]).await?;
     let mode = state
         .connect_with_options(&id, &name, &url, Auth::new(username, saved.password), options, saved.extra)
         .await?;
@@ -305,4 +305,24 @@ pub async fn get_keyspace(state: State<'_, RedisState>) -> Result<KeyspaceInfo, 
 pub async fn ssh_forget_host_key(host: String, port: u16) -> Result<bool, String> {
     let path = ssh_tunnel::known_hosts_file();
     secrets::blocking(move || ssh_tunnel::forget_host_key(&path, &ssh_tunnel::host_id(&host, port))).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn typed_redis_password_does_not_require_keychain_access() {
+        let target = SecretTarget::default();
+        // A new connection, an edited connection, and an explicit override.
+        for (id, use_saved) in [(None, false), (Some("edited"), false), (Some("edited"), true)] {
+            let typed = [Some(" form value ".into()), None, None];
+            let selected = saved_secrets(&target, id, use_saved, typed).await.unwrap();
+            assert_eq!(selected.password.as_deref(), Some(" form value "));
+        }
+        // Opting out with a cleared field must not look up an old password.
+        let empty = [Some(String::new()), None, None];
+        let cleared = saved_secrets(&target, Some("invalid/id"), false, empty).await.unwrap();
+        assert!(cleared.password.is_none());
+    }
 }

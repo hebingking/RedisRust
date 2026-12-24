@@ -119,6 +119,26 @@ fn wait_done(rx: &mpsc::Receiver<Value>, job: u64, timeout: Duration) -> Value {
     }
 }
 
+// Separate, loopback-only fixture with authentication required. Unlike the
+// ordinary isolated server, a connection that omitted AUTH cannot pass PING.
+#[test]
+#[ignore = "Requires the disposable ACL fixture on REDISRUST_AUTH_TEST_PORT"]
+fn test_button_and_connect_use_the_same_typed_acl_password() {
+    let port: u16 = std::env::var("REDISRUST_AUTH_TEST_PORT").unwrap().parse().unwrap();
+    let ui = new_ui();
+    let mut form = json!({
+        "url": format!("127.0.0.1:{}", port), "username": "form-test",
+        "password": "local-fixture-only", "savedId": null, "useSavedPassword": false,
+        "options": { "db": 7, "readOnly": true }, "sshSecret": null, "sentinelSecret": null
+    });
+    assert!(ui.call("test_connection", form.clone()).unwrap().is_u64());
+    form["id"] = json!("form-test");
+    form["name"] = json!("form-test");
+    let info = ui.call("connect_redis", form).unwrap();
+    assert_eq!(info["id"], "form-test");
+    ui.ok("disconnect_redis", json!({ "id": "form-test" }));
+}
+
 fn start_analysis(ui: &Ui, id: &str, epoch: &str, req: Value) -> u64 {
     let mut base = json!({
         "connectionId": id, "connectionEpoch": epoch, "dbs": [0], "mode": "memory",
@@ -279,6 +299,29 @@ fn db02_binary_keys_and_exact_search() {
     let all = ui.ok("browse_keys", json!({ "scope": sc, "pattern": "*", "exact": false, "cursor": "0", "count": 200 }));
     let keys = all["keys"].as_array().unwrap();
     assert_eq!(keys.len(), 8, "{:?}", keys);
+    let session = ui.ok("start_browse", json!({"scope":sc, "pattern":"*", "exact":false}));
+    let progress = ui.ok("append_browse", json!({"scope":sc,"sessionId":session,"count":200}));
+    assert_eq!(progress["loaded"], 8);
+    assert_eq!(progress["exhausted"], true);
+    assert!(progress.get("keys").is_none());
+    let mut args = json!({"scope":sc,"sessionId":session,"tree":true,"delimiter":":","folder":"","offset":0,"limit":50});
+    let root = ui.ok("browse_window", args.clone());
+    assert_eq!(root["total"],8);
+    assert_eq!(root["rows"][0]["folder"],b64s("user:"));
+    assert!(root["rows"].as_array().unwrap().iter().any(|r|r["keyB64"]==b64s("user")));
+    args["folder"] = root["rows"][0]["folder"].clone();
+    let child = ui.ok("browse_window", args.clone());
+    assert_eq!(child["rows"][0]["displayName"],"user:42");
+    args["tree"] = json!(false);
+    let flat = ui.ok("browse_window", args.clone());
+    for key in keys {
+        assert!(flat["rows"].as_array().unwrap().iter().any(|r|r["keyB64"]==key["keyB64"]));
+    }
+    args["scope"]["db"] = json!(1);
+    assert!(ui.call("browse_window",args.clone()).is_err());
+    args["scope"] = sc.clone();
+    ui.ok("release_browse",json!({"scope":sc,"sessionId":session}));
+    assert!(ui.call("browse_window",args).is_err());
     let names: Vec<String> = keys.iter().map(|k| k["displayName"].as_str().unwrap().to_string()).collect();
     assert!(names.contains(&"中文键".to_string()));
     assert!(names.contains(&"bad\\xff\\xfe".to_string()), "非法 UTF-8 显示规则: {:?}", names);
@@ -435,6 +478,19 @@ fn db04_baseline_sort_filter_and_csv() {
         assert_eq!(top[i]["key"].as_str().unwrap(), baseline[i].0, "Top 顺序 {}", i);
         assert_eq!(top[i]["bytes"].as_u64().unwrap(), baseline[i].1, "Top 字节 {}", i);
     }
+
+    let asc = ui.ok("analysis_page", json!({"jobId":job,"db":0,"sort":"mem_asc","pageSize":8}));
+    let mut sorted = baseline.clone();
+    sorted.sort_by(|a,b|a.1.cmp(&b.1).then_with(||a.0.cmp(&b.0)));
+    for (i, row) in asc["rows"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(row["displayName"],sorted[i].0);
+    }
+    let next = &asc["nextToken"];
+    let second = ui.ok("analysis_page",json!({"jobId":job,"db":0,"sort":"mem_asc","pageToken":next,"pageSize":4}));
+    assert_eq!(second["rows"][0]["displayName"],sorted[8].0);
+    assert_eq!(second["totalBytes"],asc["totalBytes"]);
+    assert!(ui.call("analysis_page",json!({"jobId":job,"db":0,"sort":"key_asc","pageToken":next})).is_err());
+    assert!(ui.call("analysis_page",json!({"jobId":job,"db":0,"sort":"mem_asc","minBytes":1,"pageToken":next})).is_err());
 
     // 分页（内存降序）：用上一页令牌稳定翻页，无重漏，且与基准顺序一致
     let mut all_rows = Vec::new();
@@ -994,4 +1050,91 @@ fn overview_slowlog_readonly_and_legacy_context() {
     ui.ok("set_legacy_context", json!({ "id": "rw", "db": 2 }));
     assert_eq!(ui.epoch("rw"), e_rw, "旧版兼容上下文不应使作用域化标签代次失效");
     assert_eq!(ui.detail(&sc, b"ro:key").unwrap()["value"]["data"], "v");
+}
+
+#[test]
+fn db07_estimate_and_fast_scan_without_type_ttl_or_value_permissions() {
+    let Some(url) = test_url() else { return };
+    let _g = lock();
+    flushall(&url);
+    seed(&url, 0, &[c(&["SET", "outside", "db0"])]);
+    seed(&url, 7, &[
+        c(&["SET", "only", "db7"]),
+        c(&["ACL", "SETUSER", "measure", "reset", "on", ">local", "~*", "+ping", "+hello",
+            "+auth", "+client", "+select", "+dbsize", "+scan", "+memory|usage", "+randomkey"]),
+    ]);
+    let ui = new_ui();
+    let epoch = ui.connect_as("measure", &url, Some("measure"), Some("local"));
+    let estimate = ui.ok("estimate_db_memory", json!({
+        "scope": ui.scope("measure", &epoch, 7), "protected": true
+    }));
+    assert_eq!(estimate["samples"], 1);
+    assert_eq!(estimate["total"], 1);
+    assert!(estimate["bytes"].as_u64().unwrap() > 0);
+    let rx = ui.progress_rx();
+    let (job, done, snap) = scope_of(&ui, Some(&rx), "measure", &epoch,
+        json!({"dbs":[7], "persistIndex":false, "commandsPerSecond":80000}));
+    assert_eq!(done["state"], "completed");
+    let row = &snap["dbs"][0];
+    assert_eq!(row["bytes"], estimate["bytes"]);
+    assert_eq!(row["topKeys"][0]["key"], "only");
+    assert_eq!(row["indexAvailable"], false);
+    ui.ok("release_analysis", json!({"jobId":job}));
+}
+
+/// 自行启动独立、空的回环 Redis，明确指定 REDISRUST_TEST_URL 后单独运行。
+#[test]
+#[ignore = "仅在一次性本地空库生成百万个测试键"]
+fn million_key_browse() {
+    let url = test_url().unwrap();
+    let addr: std::net::SocketAddr = url.strip_prefix("redis://").unwrap().parse().unwrap();
+    assert!(addr.ip().is_loopback());
+    let _g = lock();
+    let mut con = block_on(direct(&url, 0));
+    assert_eq!(block_on(redis::cmd("DBSIZE").query_async::<u64>(&mut con)).unwrap(), 0);
+    for group in 0..1000 {
+        let mut p = redis::pipe();
+        for i in 0..1000 {
+            p.cmd("SET").arg(format!("group{group}:key{i}")).arg("x").arg("NX").ignore();
+        }
+        block_on(p.query_async::<()>(&mut con)).unwrap();
+    }
+    let ui = new_ui();
+    let epoch = ui.connect_as("local", &url, None, None);
+    let sc = ui.scope("local", &epoch, 0);
+    let session = ui.ok("start_browse",json!({"scope":sc,"pattern":"*","exact":false}));
+    let started=Instant::now();
+    let mut calls=0;
+    let mut args=json!({"scope":sc,"sessionId":session,"tree":true,"delimiter":":","folder":"","offset":0,"limit":48});
+    loop {
+        let p = ui.ok("append_browse",json!({"scope":sc,"sessionId":session,"count":4000}));
+        calls+=1;
+        let root=ui.ok("browse_window",args.clone());
+        assert!(root["rows"].as_array().unwrap().len()<=48);
+        if p["exhausted"]==true {
+            assert_eq!(p["loaded"],1000000);
+            assert_eq!(root["total"],1000);
+            break;
+        }
+    }
+    println!("SCAN + incremental tree: {calls} batches in {:?}",started.elapsed());
+    args["folder"]=json!(b64s("group31:"));
+    let started=Instant::now();
+    let child=ui.ok("browse_window",args.clone());
+    assert_eq!(child["count"],1000);
+    assert_eq!(child["rows"][10]["displayName"],"group31:key10");
+    println!("cold folder {:?}",started.elapsed());
+    let started=Instant::now();
+    for i in 0..100 {
+        args["offset"]=json!(i*9);
+        let page=ui.ok("browse_window",args.clone());
+        assert_eq!(page["rows"].as_array().unwrap().len(),48);
+    }
+    println!("100 warm folder windows {:?}",started.elapsed());
+    args["tree"]=json!(false);
+    args["offset"]=json!(999952);
+    let last=ui.ok("browse_window",args);
+    assert_eq!(last["rows"].as_array().unwrap().len(),48);
+    assert_eq!(last["total"],1000000);
+    ui.ok("release_browse",json!({"scope":sc,"sessionId":session}));
 }

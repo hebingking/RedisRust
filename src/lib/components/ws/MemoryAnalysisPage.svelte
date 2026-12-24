@@ -1,15 +1,13 @@
 <script lang="ts">
-  import { onMount, onDestroy } from 'svelte';
+  import { onMount } from 'svelte';
   import { get } from 'svelte/store';
   import Icons from '$lib/components/Icons.svelte';
   import PrefixTree from './PrefixTree.svelte';
+  import MemoryOverview from './MemoryOverview.svelte';
   import {
-    analysisOptions,
-    analysisUi,
-    saveAnalysisOptions,
+    analysisJobs, emptyState, manualOptions, configureAnalysis, readMemoryCache, optionsFor,
     startAnalysis,
     controlAnalysis,
-    restoreAnalysis,
     refreshSnapshot,
     fetchAnalysisPage,
     exportAnalysisCsv,
@@ -18,7 +16,6 @@
   } from '$lib/stores/analysis';
   import {
     connRuntime,
-    patchRuntime,
     ensureConnected,
     refreshConnectionInfo,
     openTab,
@@ -30,19 +27,37 @@
   import { notify, notifyError } from '$lib/stores/toast';
   import type { AnalysisProgress, AnalysisSnapshot, DbReport, DetailPage, DetailRow, ExportResult, TreeNode } from '$lib/types';
 
+  import { speeds, intervals, liveCounts, type Cache, type Policy } from '$lib/stores/memoryPolicy';
+
   export let connectionId: string;
 
   $: rt = $connRuntime[connectionId];
   $: conn = $savedConnections.find((c) => c.id === connectionId);
   $: readOnly = !!conn?.readOnly;
-  $: ui = $analysisUi;
-  $: isThisConn = ui.connectionId === connectionId || (ui.connectionId === null && ui.jobId === null);
-  $: jobId = ui.connectionId === connectionId ? ui.jobId : null;
-  $: snapshot = ui.connectionId === connectionId ? ui.snapshot : null;
-  $: progress = ui.connectionId === connectionId ? ui.progress : {};
-  $: options = $analysisOptions;
+  $: ui = $analysisJobs[connectionId] ?? emptyState(conn);
+  $: jobId = ui.jobId;
+  $: snapshot = ui.snapshot;
+  $: progress = ui.progress;
+  let lastSpeed = get(analysisJobs)[connectionId]?.policy.speed ?? 'smart';
+  let options: AnalysisUiOptions = manualOptions(connectionId, lastSpeed);
+  $: if (ui.policy.speed !== lastSpeed) {
+    lastSpeed = ui.policy.speed;
+    options.commandsPerSecond = speeds[ui.policy.speed].rate;
+  }
+  let offlineCache: Cache | null = null;
+  let readSeq = 0;
+  $: if (!rt?.epoch && conn) loadOffline(conn);
+  function loadOffline(target: Parameters<typeof readMemoryCache>[0]) {
+    const seq = ++readSeq;
+    void readMemoryCache(target).then(({ cache }) => {
+      if (seq === readSeq) offlineCache = cache;
+    });
+  }
+  $: counts = liveCounts(rt?.dbs, rt?.overview);
+  $: protectedProd = conn?.envTag === 'prod' && ui.policy.protect;
+  $: pinned = jobId && !ui.automatic && (snapshot?.mode === 'full' || ui.pattern !== '*');
   $: jobState = computeJobState(snapshot, progress);
-  $: running = jobState === 'running' || jobState === 'queued' || jobState === 'paused';
+  $: running = ui.starting || (!!jobId && !snapshot?.finishedAt);
   $: dbUniverse = buildUniverse(rt, options.dbs);
   $: selectedDbs = effectiveSelected(options.dbs, dbUniverse, rt);
   $: displayDbs = computeDisplayDbs(selectedDbs, snapshot, progress);
@@ -51,7 +66,6 @@
   let lastDetailDb = -1;
   let lastJobId: number | null = null;
   let connecting = false;
-  let restoring = true;
 
   // 完整明细分页状态
   let sort = 'mem_desc';
@@ -68,46 +82,19 @@
   let exportError = '';
   let locating = false;
 
-  onMount(async () => {
-    void refreshEventsRefresh();
-    try {
-      await restoreAnalysis(connectionId);
-      if (rt?.epoch) void refreshSnapshot();
-    } finally {
-      restoring = false;
-    }
-  });
-
-  function refreshEventsRefresh() {
-    const h = () => {
-      if (get(analysisUi).connectionId === connectionId) void refreshSnapshot();
+  onMount(() => {
+    const refresh = () => {
+      void refreshSnapshot(connectionId);
       void refreshConnectionInfo(connectionId);
     };
-    window.addEventListener('ws-refresh', h);
-    cleanup = () => window.removeEventListener('ws-refresh', h);
-  }
-  let cleanup: (() => void) | null = null;
-  onDestroy(() => cleanup?.());
+    window.addEventListener('ws-refresh', refresh);
+    return () => window.removeEventListener('ws-refresh', refresh);
+  });
 
-  // 分析结果同步到连接树的内存占比
-  $: if ($analysisUi.connectionId === connectionId && ($analysisUi.snapshot || Object.keys($analysisUi.progress).length)) {
-    syncRuntime($analysisUi.snapshot, $analysisUi.progress);
-  }
-
-  function syncRuntime(snap: AnalysisSnapshot | null, prog: Record<number, AnalysisProgress>) {
-    const last: Record<number, { bytes: number; at: number; state: string }> = {};
-    if (snap) {
-      for (const r of snap.dbs) {
-        last[r.db] = { bytes: r.bytes, at: Number(r.finishedAt || snap.finishedAt || Date.now()), state: r.state };
-      }
-    }
-    for (const [k, p] of Object.entries(prog)) {
-      const db = Number(k);
-      if (!last[db] || p.bytes > 0) {
-        last[db] = { bytes: p.bytes, at: Date.now(), state: p.state };
-      }
-    }
-    if (Object.keys(last).length) patchRuntime(connectionId, { lastAnalysis: last });
+  function changePolicy(patch: Partial<Policy>) {
+    if (patch.keepHistory === false && Object.values(ui.cache.history).some(rows => rows.length > 1) &&
+        !confirm('关闭后将仅保留每个 DB 的最新汇总，清除更早的趋势记录。是否继续？')) return;
+    void configureAnalysis(connectionId, { ...ui.policy, ...patch });
   }
 
   function computeJobState(snap: AnalysisSnapshot | null, prog: Record<number, AnalysisProgress>): string {
@@ -147,14 +134,15 @@
   }
 
   function computeDisplayDbs(sel: number[], snap: AnalysisSnapshot | null, prog: Record<number, AnalysisProgress>): number[] {
-    const set = new Set<number>(sel);
+    const set = new Set<number>(snap ? snap.queue : sel);
+    if (snap?.currentDb != null) set.add(snap.currentDb);
     if (snap) for (const r of snap.dbs) set.add(r.db);
     for (const k of Object.keys(prog)) set.add(Number(k));
     return [...set].sort((a, b) => a - b);
   }
 
   function toggleDb(db: number) {
-    if (running || readOnly) return;
+    if (running) return;
     const cur = new Set(selectedDbs);
     if (cur.has(db)) cur.delete(db);
     else cur.add(db);
@@ -162,7 +150,7 @@
       notify('至少选择一个 DB', 'info');
       return;
     }
-    saveAnalysisOptions({ ...get(analysisOptions), dbs: [...cur].sort((a, b) => a - b) });
+    options.dbs = [...cur].sort((a, b) => a - b);
   }
 
   async function connectNow() {
@@ -170,7 +158,6 @@
     connecting = true;
     try {
       await ensureConnected(conn);
-      await refreshConnectionInfo(conn.id);
     } catch (e) {
       notifyError(e);
     } finally {
@@ -178,11 +165,18 @@
     }
   }
 
+  async function quickScan(dbs: number[]) {
+    if (!rt?.epoch || running || ui.sampling || !dbs.length) return;
+    if (pinned && !confirm('新的扫描会释放当前手动报告和临时索引，是否继续？')) return;
+    resultDb = dbs[0];
+    await startAnalysis(connectionId, rt.epoch, dbs, optionsFor(ui.policy.speed));
+  }
+
   async function start() {
     if (!rt?.epoch || !conn) return;
-    const opts: AnalysisUiOptions = { ...get(analysisOptions), dbs: selectedDbs };
-    if (opts.commandsPerSecond < 1) {
-      notify('每秒命令数必须大于 0', 'error');
+    const opts: AnalysisUiOptions = { ...options, dbs: selectedDbs };
+    if (!Number.isInteger(opts.commandsPerSecond) || opts.commandsPerSecond < 1 || opts.commandsPerSecond > 1000000) {
+      notify('每秒命令数必须是 1 至 1,000,000 的整数', 'error');
       return;
     }
     page = null;
@@ -192,19 +186,20 @@
     exportResult = null;
     exportError = '';
     await startAnalysis(connectionId, rt.epoch, selectedDbs, opts);
-    const st = get(analysisUi);
+    const st = get(analysisJobs)[connectionId];
+    if (!st) return;
     if (st.error) notify(st.error, 'error');
-    else notify('分析任务已启动');
+    else if (st.jobId) notify('分析任务已启动');
   }
 
   async function control(action: 'pause' | 'resume' | 'cancel') {
-    await controlAnalysis(action);
+    await controlAnalysis(connectionId, action);
     if (action === 'cancel') notify('已请求取消，当前批次完成后停止并保留结果', 'info');
   }
 
   async function release() {
     if (!jobId) return;
-    await releaseAnalysis();
+    await releaseAnalysis(connectionId);
     page = null;
     pageError = '';
     pageTokens = [null];
@@ -248,7 +243,7 @@
     const report = snap?.dbs.find((r) => r.db === db) || null;
     const prog = progMap[db] || null;
     const isRunning = js === 'running' || js === 'queued' || js === 'paused';
-    if (prog && (prog.state === 'running' || prog.state === 'paused') && js !== 'completed' && js !== 'cancelled' && js !== 'partial' && js !== 'failed') return prog.state;
+    if (prog && isRunning) return prog.state;
     if (report) return report.state;
     if (prog) return prog.state;
     if (isRunning && snap?.currentDb === db) return 'running';
@@ -319,14 +314,21 @@
     if (loadNow) void loadPage(true);
   }
 
-  async function loadPage(reset: boolean) {
+  let pageRequest = 0;
+  async function loadPage(reset: boolean, target = 0) {
     if (!jobId || !resultDbReady) return;
+    const request = ++pageRequest;
+    if (reset) {
+      page = null;
+      pageTokens = [null];
+      pageIndex = 0;
+    }
     const reqDb = resultDb;
     const reqJob = jobId;
     pageLoading = true;
     pageError = '';
     try {
-      const token = pageTokens[pageIndex] || null;
+      const token = pageTokens[target] || null;
       const res = await fetchAnalysisPage(reqJob, reqDb, {
         sort,
         keyType: filterType,
@@ -335,26 +337,23 @@
         pageToken: reset ? null : token,
       });
       // 切库/新任务后丢弃过期响应
-      if (reqDb !== resultDb || reqJob !== jobId) return;
+      if (request !== pageRequest || reqDb !== resultDb || reqJob !== jobId) return;
       page = res;
-      if (reset) {
-        pageTokens = [null];
-        pageIndex = 0;
-      }
-      if (res.nextToken) {
-        pageTokens = pageTokens.slice(0, pageIndex + 1);
-        pageTokens.push(res.nextToken);
-      }
+      pageIndex = target;
+      pageTokens.length = target + 1;
+      if (res.nextToken) pageTokens.push(res.nextToken);
     } catch (e) {
-      if (reqDb === resultDb && reqJob === jobId) pageError = e instanceof Error ? e.message : String(e);
+      if (request === pageRequest && reqDb === resultDb && reqJob === jobId) pageError = e instanceof Error ? e.message : String(e);
     } finally {
-      if (reqDb === resultDb && reqJob === jobId) pageLoading = false;
+      if (request === pageRequest && reqDb === resultDb && reqJob === jobId) pageLoading = false;
     }
   }
 
   // 新任务（jobId 变化）时清空上一任务的错误、分页与导出状态，避免旧错误横幅残留
   $: if (jobId !== lastJobId) {
+    pageRequest++;
     lastJobId = jobId;
+    pageLoading = false;
     page = null;
     pageError = '';
     pageTokens = [null];
@@ -370,10 +369,13 @@
   }
 
   $: if (resultDb !== lastDetailDb) {
+    pageRequest++;
     lastDetailDb = resultDb;
+    pageLoading = false;
+    page = null;
     pageError = '';
     const { report } = reportFor(resultDb);
-    const available = !!report?.indexAvailable && snapshot?.mode === 'full';
+    const available = !!report?.finishedAt && !!report.indexAvailable && snapshot?.mode === 'full';
     if (available) {
       sort = 'mem_desc';
       filterType = 'all';
@@ -390,7 +392,7 @@
   // 分析完成 / 快照更新后，若当前 DB 有索引且尚未加载，则自动加载第一页
   $: if (snapshot && resultDbReady && !pageLoading && !page && !pageError) {
     const { report } = reportFor(resultDb);
-    if (report?.indexAvailable && snapshot.mode === 'full') {
+    if (report?.finishedAt && report.indexAvailable && snapshot.mode === 'full') {
       void loadPage(true);
     }
   }
@@ -423,14 +425,12 @@
 
   function nextPage() {
     if (!page?.nextToken) return;
-    pageIndex += 1;
-    void loadPage(false);
+    void loadPage(false, pageIndex + 1);
   }
 
   function prevPage() {
     if (pageIndex <= 0) return;
-    pageIndex -= 1;
-    void loadPage(false);
+    void loadPage(false, pageIndex - 1);
   }
 
   async function doExport() {
@@ -492,12 +492,22 @@
     </div>
     <div class="head-right">
       {#if rt?.epoch}
-        <span class="state-pill {jobState}"><i class="dot"></i>{stateLabel(jobState)}{jobId ? ` · 任务 #${jobId}` : ''}</span>
+        <span class="state-pill {jobState}"><i class="dot"></i>{ui.sampling ? '抽样中' : !jobId && Object.keys(ui.cache.history).length ? '已加载汇总' : stateLabel(jobState)}{jobId ? ` · 任务 #${jobId}` : ''}</span>
       {:else}
         <span class="state-pill idle"><i class="dot"></i>未连接</span>
       {/if}
     </div>
   </div>
+
+  {#if rt?.epoch}
+    <MemoryOverview {counts} cache={ui.cache} policy={ui.policy} used={rt.overview?.usedMemory ?? 0}
+      cluster={!!rt.dbs?.cluster} disabled={running || ui.sampling || !ui.ready || !!rt.error} scan={quickScan} />
+    {#if rt.error}<div class="banner warn">连接信息刷新失败，显示上次记录 · {rt.error}</div>{/if}
+  {:else if offlineCache && Object.keys(offlineCache.history).length}
+    <MemoryOverview offline cache={offlineCache} policy={ui.policy} used={offlineCache.used}
+      counts={Object.fromEntries(Object.entries(offlineCache.history).map(([db, history]) => [db, history[0]?.keys ?? 0]))}
+      scan={quickScan} />
+  {/if}
 
   {#if !rt?.epoch}
     <div class="gate">
@@ -511,9 +521,58 @@
       <p class="muted">内存分析始终使用独立作用域连接（连接 + 代次 + DB），不会影响其他标签页。</p>
     </div>
   {:else}
+    <section class="panel">
+      <div class="panel-title">
+        <b>分析策略</b>
+        {#if ui.sampling}<span class="state-pill running">首次抽样中</span>
+        {:else if running && ui.automatic}<span class="state-pill running">{jobState === 'paused' ? '后台已暂停' : '后台扫描中'}</span>
+        {:else if protectedProd && ui.policy.auto !== 'off'}<span class="muted">生产保护已启用，仅对无缓存的 DB 抽样</span>
+        {:else if ui.policy.auto === 'off'}<span class="muted">只更新实例信息，不自动抽样或扫描</span>
+        {:else if pinned && (ui.policy.auto !== 'cache' || ui.policy.onChange)}<span class="muted">保留手动报告，释放任务后恢复自动扫描</span>
+        {:else if ui.policy.auto === 'connect'}<span class="muted">下次连接时，全扫所有非空 DB 一次</span>
+        {:else if ui.policy.auto === 'timed' && ui.nextScan}<span class="muted">下次全扫约在 {new Date(ui.nextScan).toLocaleString()}</span>
+        {:else}<span class="muted">优先读本地汇总，仅对无缓存的 DB 抽样</span>{/if}
+      </div>
+      <div class="opt-grid">
+        <label class="opt">当前连接
+          <select value={ui.policy.auto} disabled={!ui.ready || ui.starting} on:change={(e) => changePolicy({ auto: e.currentTarget.value as Policy['auto'], onChange: false })}>
+            <option value="cache">智能缓存（推荐）</option>
+            <option value="off">仅手动分析</option>
+            <option value="timed">定时全量分析</option>
+            <option value="connect">每次连接全量分析</option>
+          </select>
+        </label>
+        {#if ui.policy.auto === 'timed'}
+          <label class="opt">全扫间隔
+            <select value={ui.policy.minutes} disabled={protectedProd} on:change={(e) => changePolicy({ minutes: Number(e.currentTarget.value) })}>
+              {#each intervals as minutes}<option value={minutes}>{minutes === 30 ? '30 分钟' : minutes / 60 + ' 小时'}</option>{/each}
+            </select>
+          </label>
+        {/if}
+        <label class="opt">性能档
+          <select value={ui.policy.speed} disabled={!ui.ready || running || ui.sampling} on:change={(e) => changePolicy({ speed: e.currentTarget.value as Policy['speed'] })}>
+            {#each Object.entries(speeds) as [key, speed]}
+              <option value={key}>{speed.name} · {speed.rate.toLocaleString()} 命令/秒</option>
+            {/each}
+          </select>
+        </label>
+      </div>
+      <div class="policy-flags">
+        <label class="chk"><input type="checkbox" checked={ui.policy.keepHistory} on:change={e => { changePolicy({ keepHistory: e.currentTarget.checked }); e.currentTarget.checked = get(analysisJobs)[connectionId].policy.keepHistory; }} />保留历史汇总</label>
+        <label class="chk"><input type="checkbox" disabled={!ui.policy.keepHistory} checked={ui.policy.keepHistory && ui.policy.trend} on:change={e => changePolicy({ trend: e.currentTarget.checked })} />全扫趋势</label>
+        <label class="chk"><input type="checkbox" checked={ui.policy.alerts} on:change={e => changePolicy({ alerts: e.currentTarget.checked })} />变化提醒</label>
+        {#if conn?.envTag === 'prod'}
+          <label class="chk"><input type="checkbox" checked={ui.policy.protect} on:change={e => changePolicy({ protect: e.currentTarget.checked })} />生产保护</label>
+        {/if}
+        {#if ui.policy.auto !== 'off'}
+          <label class="chk" title="任一 DB 的 Key 数量或实例内存变化达到 10%，至少间隔 60 秒"><input type="checkbox" disabled={protectedProd} checked={!protectedProd && ui.policy.onChange} on:change={e => changePolicy({ onChange: e.currentTarget.checked })} />变化 ≥ 10% 时自动全扫</label>
+        {/if}
+      </div>
+      {#if ui.storageWarning}<span class="warn-inline">本地存储不可用，设置或汇总可能无法跨会话保存。</span>{/if}
+    </section>
     <!-- 选项区 -->
     <section class="panel">
-      <div class="panel-title"><b>分析选项</b><span class="muted">默认顺序分析所选 DB；同一实例同时只有一个活动 DB</span></div>
+      <div class="panel-title"><b>手动分析</b><span class="muted">所选 DB 依次执行，以下设置只用于手动任务</span></div>
       <div class="opt-grid">
         <label class="opt">
           <span>匹配模式（SCAN MATCH）</span>
@@ -521,13 +580,13 @@
         </label>
         <label class="opt">
           <span>分析模式</span>
-          <select bind:value={options.mode} disabled={running}>
+          <select bind:value={options.mode} on:change={(e) => options.persistIndex = e.currentTarget.value === 'full'} disabled={running}>
             <option value="memory">仅统计内存（前缀树 + Top N）</option>
             <option value="full">完整明细（额外建立本地可分页索引）</option>
           </select>
         </label>
         <label class="opt">
-          <span>每秒后台命令数（重试也计费）</span>
+          <span>每秒命令上限</span>
           <input type="number" min="1" max="1000000" bind:value={options.commandsPerSecond} disabled={running} />
         </label>
         <label class="opt">
@@ -548,7 +607,7 @@
         </label>
         <div class="opt checks">
           <label class="chk"><input type="checkbox" bind:checked={options.groupIds} disabled={running} /> 数字 / UUID / 长十六进制段归并</label>
-          <label class="chk"><input type="checkbox" bind:checked={options.persistIndex} disabled={running} /> 开启本地临时索引（redb，完整明细与大数据推荐）</label>
+          <label class="chk"><input type="checkbox" bind:checked={options.persistIndex} disabled={running} /> 使用磁盘临时索引（适合超大库）</label>
         </div>
       </div>
 
@@ -580,8 +639,8 @@
       </div>
 
       <div class="actions">
-        {#if !running}
-          <button class="btn primary" on:click={start} disabled={selectedDbs.length === 0 || ui.starting}>
+        {#if !running || ui.starting}
+          <button class="btn primary" on:click={start} disabled={!ui.ready || selectedDbs.length === 0 || ui.starting || ui.sampling}>
             <Icons name="play" size={12} /> {ui.starting ? '启动中…' : '开始分析'}
           </button>
         {:else}
@@ -593,18 +652,18 @@
           <button class="btn danger" on:click={() => control('cancel')}><Icons name="stop" size={12} /> 取消</button>
         {/if}
         {#if jobId}
-          <button class="btn" on:click={() => refreshSnapshot()}><Icons name="refresh" size={12} /> 刷新快照</button>
+          <button class="btn" on:click={() => refreshSnapshot(connectionId)}><Icons name="refresh" size={12} /> 刷新快照</button>
           <button class="btn" on:click={release}>释放任务与临时索引</button>
         {/if}
         {#if !running && options.mode === 'full' && !options.persistIndex}
-          <span class="warn-inline">未开启本地临时索引：完整明细仅保存在内存，超过 128 MiB 预算会明确暂停并保留部分结果。</span>
+          <span class="warn-inline">明细仅保存在内存，去重超过 128 MiB 后需开启磁盘索引重跑。</span>
         {/if}
       </div>
       {#if ui.error}<div class="banner err"><Icons name="alert" size={13} /> {ui.error}</div>{/if}
     </section>
 
     <!-- 进度区 -->
-    {#if jobId || displayDbs.length > 0}
+    {#if jobId}
       <section class="panel">
         <div class="panel-title">
           <b>进度</b>
@@ -634,32 +693,31 @@
                 <div><span>已测内存</span><b>{cs.measured.toLocaleString()}</b></div>
                 <div><span>已消失</span><b>{cs.vanished.toLocaleString()}</b></div>
                 <div><span>失败</span><b>{cs.failed.toLocaleString()}</b></div>
-                <div><span>合计内存</span><b title={`${cs.bytes.toLocaleString()} 字节`}>{fmtBytes(cs.bytes)}</b></div>
+                <div><span>合计内存</span><b title={`${cs.bytes.toLocaleString()} 字节`}>{cs.measured || cs.memoryComplete && rs === 'completed' ? fmtBytes(cs.bytes) : '—'}</b></div>
                 <div><span>速率</span><b>{cs.rate > 0 ? `${cs.rate.toFixed(0)}/s` : '—'}</b></div>
                 <div><span>耗时</span><b>{fmtDuration(cs.elapsedMs)}</b></div>
               </div>
               <div class="prog-bar" title={cs.totalAtStart ? `已扫描 ${cs.scanned} / 起始 ${cs.totalAtStart}` : ''}>
                 <i style={`width:${cs.totalAtStart ? Math.min(100, pctOf(cs.scanned, cs.totalAtStart)).toFixed(1) : '0'}%`}></i>
               </div>
+              {#if snapshot?.dbs.find(r => r.db === db)?.finishedAt}
               <div class="completeness">
                 <span class="cflag" class:ok={cs.countComplete} class:bad={!cs.countComplete}>{cs.countComplete ? '数量完整' : '数量不全'}</span>
                 <span class="cflag" class:ok={cs.memoryComplete} class:bad={!cs.memoryComplete}>{cs.memoryComplete ? '内存完整' : '内存不全'}</span>
-                <span class="cflag" class:ok={cs.detailComplete} class:bad={!cs.detailComplete}>{cs.detailComplete ? '明细完整' : '明细不全'}</span>
+                {#if snapshot.mode === 'full'}<span class="cflag" class:ok={cs.detailComplete} class:bad={!cs.detailComplete}>{cs.detailComplete ? '明细完整' : '明细不全'}</span>{/if}
               </div>
+              {/if}
               {#if cs.note}<div class="prog-note"><Icons name="info" size={11} /> {cs.note}</div>{/if}
               {#if cs.error && !cs.note}<div class="prog-note err">{cs.error}</div>{/if}
               {#each cs.errors as err}<div class="prog-note err">{err}</div>{/each}
             </div>
           {/each}
         </div>
-        {#if !restoring && !jobId && !ui.starting && !ui.error}
-          <div class="empty-hint">尚未开始分析。选择 DB 后点击“开始分析”；重进页面会自动从后端任务注册表恢复上一次任务快照。</div>
-        {/if}
       </section>
     {/if}
 
     <!-- 结果区 -->
-    {#if snapshot && snapshot.dbs.length > 0}
+    {#if snapshot && snapshot.finishedAt && snapshot.dbs.length > 0}
       <section class="panel results">
         <div class="panel-title">
           <b>结果</b>
@@ -683,7 +741,7 @@
           {@const counts = liveCounters(report.db, snapshot, progress)}
           <div class="summary">
             <div class="sum-card"><span>Key 数量（已测内存）</span><b>{counts.measured.toLocaleString()}</b></div>
-            <div class="sum-card"><span>合计内存</span><b>{fmtBytes(counts.bytes)} <small>{counts.bytes.toLocaleString()} B</small></b></div>
+            <div class="sum-card"><span>合计内存</span><b>{#if counts.measured || counts.memoryComplete}{fmtBytes(counts.bytes)} <small>{counts.bytes.toLocaleString()} B</small>{:else}—{/if}</b></div>
             <div class="sum-card"><span>去重 Key 数</span><b>{counts.unique.toLocaleString()}</b></div>
             <div class="sum-card"><span>已扫描候选</span><b>{counts.scanned.toLocaleString()}</b></div>
             <div class="sum-card"><span>已消失 / 失败</span><b>{counts.vanished.toLocaleString()} / {counts.failed.toLocaleString()}</b></div>
@@ -694,7 +752,7 @@
           {/if}
 
           <!-- 前缀树（前缀维度合计 + 大 Key 预览 + 数量维度） -->
-          <h3>前缀树与类型分布 <small>按内存降序；点击前缀模式可复制，用于 Key 浏览的 Glob 搜索</small></h3>
+          <h3>前缀树{snapshot.mode === 'full' ? '与类型分布' : ''} <small>按内存降序；点击前缀模式可复制，用于 Key 浏览的 Glob 搜索</small></h3>
           {#if report.tree}
             <div class="tree-table">
               <div class="pt-head">
@@ -705,7 +763,7 @@
                 <div class="cell num">无 TTL</div>
                 <div class="cell types">类型分布</div>
               </div>
-              <PrefixTree node={report.tree} totalBytes={report.tree.bytes} depth={0} maxDepth={options.maxDepth} showRoot={true} />
+              <PrefixTree showDetails={snapshot.mode === 'full'} node={report.tree} totalBytes={report.tree.bytes} depth={0} maxDepth={options.maxDepth} showRoot={true} />
             </div>
           {:else}
             <div class="empty-hint">该 DB 暂无前缀树结果。</div>
@@ -724,9 +782,9 @@
                     <tr>
                       <td class="w-rank">{i + 1}</td>
                       <td class="mono break" title={k.key}>{k.key}</td>
-                      <td class="mono">{k.keyType}</td>
+                      <td class="mono">{snapshot.mode === 'full' ? k.keyType : '—'}</td>
                       <td class="num" title={`${k.bytes.toLocaleString()} 字节`}>{fmtBytes(k.bytes)}</td>
-                      <td>{k.noTtl ? '永久' : '有 TTL'}</td>
+                      <td>{snapshot.mode !== 'full' ? '—' : k.noTtl ? '永久' : '有 TTL'}</td>
                       <td><button class="link-btn" disabled={locating || !rt?.epoch} on:click={() => locateKey(report.db, k.keyB64)}>定位</button></td>
                     </tr>
                   {/each}
@@ -804,7 +862,7 @@
                           <td class="mono">{row.keyType}</td>
                           <td>{row.pttlMs === '永久' ? '永久' : row.pttlMs === '—' ? '—' : `< ${row.pttlMs} ms`}</td>
                           <td class="num">{row.logical === '—' ? '—' : `${row.logical} ${row.unit === 'bytes' ? 'B' : row.unit}`}</td>
-                          <td class="num" title={`${row.memoryBytes} 字节`}>{fmtBytes(Number(row.memoryBytes))}</td>
+                          <td class="num" title={`${row.memoryBytes} 字节`}>{!report.memoryComplete && row.memoryBytes === '0' ? '—' : fmtBytes(Number(row.memoryBytes))}</td>
                           <td><button class="link-btn" disabled={locating || !rt?.epoch} on:click={() => locateKey(report.db, row.keyB64)}>定位</button></td>
                         </tr>
                       {/each}
@@ -841,10 +899,11 @@
   .state-pill.failed, .state-pill.cancelled { color: var(--error); background: var(--error-weak); }
   .state-pill.failed .dot, .state-pill.cancelled .dot { background: var(--error); }
   @keyframes pulse { 50% { opacity: 0.35; } }
-  .panel { border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--bg-raised); padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
+  .panel { flex: none; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--bg-raised); padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
   .panel-title { display: flex; align-items: center; gap: 8px; font-size: 13px; flex-wrap: wrap; }
   .panel-title .spacer, .spacer { flex: 1; }
   .muted { color: var(--text-muted); font-size: 11.5px; }
+  .policy-flags { display: flex; align-items: center; gap: 8px 18px; flex-wrap: wrap; }
   .opt-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 8px 12px; }
   .opt { display: flex; flex-direction: column; gap: 4px; font-size: 11.5px; color: var(--text-secondary); }
   .opt input, .opt select { height: 28px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-input); color: var(--text-primary); padding: 0 7px; font-size: 12px; outline: none; }

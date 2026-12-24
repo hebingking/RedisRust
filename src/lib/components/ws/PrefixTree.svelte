@@ -7,6 +7,7 @@
   export let totalBytes: number;
   export let depth = 0;
   export let maxDepth = 3;
+  export let showDetails = true;
   export let showRoot = false;
 
   let open = depth <= 1 && (node.kind === 'prefix' || node.kind === 'other');
@@ -63,12 +64,14 @@
       <span class="bar"><i style={`width:${Math.max(pct > 0 ? 1 : 0, pct).toFixed(1)}%`}></i></span>
       <span class="pct">{pct.toFixed(1)}%</span>
     </div>
-    <div class="cell num">{node.no_ttl.toLocaleString()}</div>
+    <div class="cell num">{showDetails ? node.no_ttl.toLocaleString() : '—'}</div>
     <div class="cell types">
+      {#if showDetails}
       {#each node.types.slice(0, 4) as t}
         <span class="tchip" title={`${t.key_type}: ${t.keys.toLocaleString()} keys / ${fmtBytes(t.bytes)}`}>{t.key_type} {t.keys.toLocaleString()}</span>
       {/each}
       {#if node.types.length > 4}<span class="more">+{node.types.length - 4}</span>{/if}
+      {:else}—{/if}
     </div>
     {#if depth >= maxDepth && hasChildren}
       <div class="cell num muted">已折叠更深层</div>
@@ -76,7 +79,7 @@
   </div>
   {#if open && hasChildren}
     {#each node.children as child}
-      <Self node={child} {totalBytes} depth={depth + 1} {maxDepth} />
+      <Self {showDetails} node={child} {totalBytes} depth={depth + 1} {maxDepth} />
     {/each}
   {/if}
 {/if}

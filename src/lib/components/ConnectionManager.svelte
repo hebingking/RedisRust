@@ -27,7 +27,7 @@
   /** 'new' opens an empty form; null selects the first saved connection. */
   export let initialId: string | null = null;
   export let variant: 'page' | 'modal' = 'page';
-  export let onConnected: () => void = () => {};
+  export let onConnected: (id: string) => void = () => {};
   export let onClose: () => void = () => {};
 
   const isTauri = isTauriEnvironment();
@@ -424,12 +424,12 @@
       if (!conn) return;
       try {
         if (wasOpen && reconnect) {
-          await reconnectSaved(conn);
+          await reconnectSaved(conn, variant === 'page');
           notifySuccess(`Reconnected “${conn.name}”`);
         } else {
-          await connectSaved(conn);
+          await connectSaved(conn, variant === 'page');
         }
-        onConnected();
+        onConnected(conn.id);
       } catch (e) {
         connectError(conn.id, e);
       }
@@ -449,8 +449,8 @@
     }
     busy = true;
     try {
-      await connectSaved(c);
-      onConnected();
+      await connectSaved(c, variant === 'page');
+      onConnected(c.id);
     } catch (e) {
       if (c.id !== selectedId && !dirty) await load(c.id);
       connectError(c.id, e);

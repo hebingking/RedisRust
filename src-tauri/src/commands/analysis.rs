@@ -1,13 +1,14 @@
 //! 多 DB 内存分析：父任务管理所选 DB 子任务（默认顺序执行），每个任务绑定
 //! `connectionId + connectionEpoch + db`，使用专用连接、限速与独立探测连接。
 //!
-//! - 仅统计内存（memory）：去重 + 分类型数量 + 前缀树 + Top N。
+//! - 仅统计内存（memory）：每个 Key 只调用 MEMORY USAGE，聚合前缀和 Top N。
 //! - 完整明细（full）：额外建立本地可分页索引（默认 redb 临时文件），支持排序、筛选、CSV 导出。
-//! - 资源预算：初始 SCAN COUNT 500、Pipeline ≤128 条命令、每个 DB 一个在途批次、
-//!   默认每秒 2000 条后台命令（重试也计费）、进度最多每 250ms 推送一次。
+//! - 按速度配置限制在途 Pipeline 数与批量，并独立探测延迟。
+//!   进度最多每 250ms 推送一次。
 
 use crate::redis_client::{open_scope_probe, resolve_scoped_parts, RedisState, ScopeCtx};
 use redis::aio::{ConnectionLike, MultiplexedConnection};
+use futures::{stream, StreamExt};
 use redis::Value;
 use redb::ReadableTable;
 use serde::{Deserialize, Serialize};
@@ -27,12 +28,23 @@ const MAX_TREE_NODES: usize = 20_000;
 const MAX_DEPTH: usize = 8;
 const MAX_TOP_N: usize = 1_000;
 const PROGRESS_EVERY: Duration = Duration::from_millis(250);
-const SCAN_COUNT: usize = 500;
-const MAX_PIPE_CMDS: usize = 128;
-/// 第一轮每 Key 3 条命令（TYPE / MEMORY USAGE / PTTL）→ 每批 42 个 Key = 126 条命令。
-const META_CHUNK: usize = 42;
-const LOGICAL_CHUNK: usize = MAX_PIPE_CMDS;
-const DEFAULT_CMD_RATE: u32 = 2_000;
+const DEFAULT_CMD_RATE: u32 = 30_000;
+
+#[derive(Clone, Copy)]
+struct Tuning {
+    count: usize,
+    batch: usize,
+    parallel: usize,
+}
+
+fn tuning(rate: u32) -> Tuning {
+    match rate {
+        0..=4_999 => Tuning { count: 500, batch: 128, parallel: 1 },
+        5_000..=49_999 => Tuning { count: 2000, batch: 512, parallel: 4 },
+        _ => Tuning { count: 4000, batch: 768, parallel: 8 },
+    }
+}
+
 const DEFAULT_MEMORY_BUDGET: u64 = 128 * 1024 * 1024;
 
 const TYPES: [&str; 8] = ["string", "hash", "list", "set", "zset", "stream", "array", "other"];
@@ -442,7 +454,12 @@ pub struct AnalysisSnapshot {
 // ─── 本地临时索引 ─────────────────────────────────────────────────────────────
 
 const TBL_SEEN: redb::TableDefinition<&[u8], ()> = redb::TableDefinition::new("seen");
-const TBL_SORTED: redb::TableDefinition<&[u8], &[u8]> = redb::TableDefinition::new("sorted");
+// 仅完整明细建立两个表。原始键 -> 稳定行号同时用于去重与键名排序。
+const TBL_KEYS: redb::TableDefinition<&[u8], u32> = redb::TableDefinition::new("key_ids");
+const TBL_ROWS: redb::TableDefinition<u32, &[u8]> = redb::TableDefinition::new("rows");
+
+mod pages;
+use pages::DetailIndex;
 
 #[derive(Clone, Debug)]
 struct RawRecord {
@@ -454,66 +471,33 @@ struct RawRecord {
     logical: i64,
 }
 
-fn sorted_key(bytes: u64, key: &[u8]) -> Vec<u8> {
-    let mut k = Vec::with_capacity(8 + key.len());
-    k.extend_from_slice(&(!bytes).to_be_bytes());
-    k.extend_from_slice(key);
-    k
+fn encode_record(r: &RawRecord) -> Vec<u8> {
+    let mut row = Vec::with_capacity(26 + r.key.len());
+    row.extend_from_slice(&r.bytes.to_le_bytes());
+    row.push(r.ty);
+    row.push(r.no_ttl as u8);
+    row.extend_from_slice(&r.pttl_ms.to_le_bytes());
+    row.extend_from_slice(&r.logical.to_le_bytes());
+    row.extend_from_slice(&r.key);
+    row
 }
 
-fn encode_record_value(r: &RawRecord) -> [u8; 18] {
-    let mut v = [0u8; 18];
-    v[0] = r.ty;
-    v[1] = r.no_ttl as u8;
-    v[2..10].copy_from_slice(&r.pttl_ms.to_le_bytes());
-    v[10..18].copy_from_slice(&r.logical.to_le_bytes());
-    v
-}
-
-fn decode_sorted(k: &[u8], v: &[u8]) -> Option<RawRecord> {
-    if k.len() < 8 || v.len() < 18 {
-        return None;
+fn decode_record(row: &[u8]) -> Result<RawRecord, String> {
+    if row.len() < 26 || row[8] as usize >= TYPES.len() {
+        return Err("临时索引记录无效".into());
     }
-    let bytes = !u64::from_be_bytes(k[..8].try_into().ok()?);
-    let key = k[8..].to_vec();
-    let ty = v[0];
-    let no_ttl = v[1] != 0;
-    let pttl_ms = i64::from_le_bytes(v[2..10].try_into().ok()?);
-    let logical = i64::from_le_bytes(v[10..18].try_into().ok()?);
-    Some(RawRecord { key, bytes, ty, no_ttl, pttl_ms, logical })
+    Ok(RawRecord {
+        key: row[26..].to_vec(),
+        bytes: u64::from_le_bytes(row[..8].try_into().unwrap()),
+        ty: row[8], no_ttl: row[9] != 0,
+        pttl_ms: i64::from_le_bytes(row[10..18].try_into().unwrap()),
+        logical: i64::from_le_bytes(row[18..26].try_into().unwrap()),
+    })
 }
 
 enum IndexStore {
     Redb(Arc<redb::Database>),
     Memory(StdMutex<Vec<RawRecord>>),
-}
-
-fn walk_index(store: &IndexStore, mut f: impl FnMut(&RawRecord) -> bool) {
-    match store {
-        IndexStore::Redb(db) => {
-            let Ok(txn) = db.begin_read() else { return };
-            let Ok(table) = txn.open_table(TBL_SORTED) else { return };
-            if let Ok(iter) = table.iter() {
-                for item in iter.flatten() {
-                    let (k, v) = item;
-                    if let Some(rec) = decode_sorted(k.value(), v.value()) {
-                        if !f(&rec) {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        IndexStore::Memory(m) => {
-            if let Ok(guard) = m.lock() {
-                for rec in guard.iter() {
-                    if !f(rec) {
-                        break;
-                    }
-                }
-            }
-        }
-    }
 }
 
 // ─── 采样解析 ────────────────────────────────────────────────────────────────
@@ -550,6 +534,108 @@ fn is_wrongtype(msg: &str) -> bool {
     msg.to_lowercase().contains("wrongtype")
 }
 
+// 轻量模式不探测 TYPE、TTL、长度，也不下载值。逐条保留 nil 和错误。
+async fn memory_only(
+    con: &MultiplexedConnection,
+    keys: Vec<Vec<u8>>,
+    samples: u32,
+    ctl: &JobCtl,
+) -> Result<Vec<SampledKey>, String> {
+    ctl.acquire(keys.len() as u64).await?;
+    let mut pipe = redis::pipe();
+    for key in &keys {
+        pipe.cmd("MEMORY").arg("USAGE").arg(key.as_slice()).arg("SAMPLES").arg(samples);
+    }
+    let values = con.clone().req_packed_commands(&pipe, 0, keys.len()).await
+        .map_err(|e| format!("内存查询失败：{}", e))?;
+    if values.len() != keys.len() { return Err("内存查询回复数量不符".into()); }
+    let mut records = Vec::with_capacity(keys.len());
+    for (key, value) in keys.into_iter().zip(values) {
+        let vanished = matches!(value, Value::Nil);
+        let bytes = match &value {
+            Value::Int(n) if *n >= 0 => Some(*n as u64),
+            _ => None,
+        };
+        if let Some(msg) = err_text(&value) {
+            if is_fatal_memory(&msg) {
+                return Err("MEMORY USAGE 不可用或当前账户权限不足，已停止统计".into());
+            }
+        }
+        records.push(SampledKey {
+            rec: RawRecord { key, bytes: bytes.unwrap_or(0), ty: type_idx("other"), no_ttl: false, pttl_ms: -2, logical: -1 },
+            memory_ok: bytes.is_some(),
+            vanished,
+            failed: !vanished && bytes.is_none(),
+            detail_failed: false,
+        });
+    }
+    Ok(records)
+}
+
+// 控制超长键名造成的请求大小，COUNT 只是提示，不能依赖它限定回复条数。
+fn key_batches(keys: Vec<Vec<u8>>, limit: usize) -> Vec<Vec<Vec<u8>>> {
+    let mut out = Vec::new();
+    let mut batch = Vec::new();
+    let mut size = 0;
+    for k in keys {
+        if !batch.is_empty() && (batch.len() >= limit || size + k.len() + 64 > 256 * 1024) {
+            out.push(std::mem::take(&mut batch));
+            size = 0;
+        }
+        size += k.len() + 64;
+        batch.push(k);
+    }
+    if !batch.is_empty() { out.push(batch); }
+    out
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryEstimate {
+    pub bytes: u64,
+    pub samples: u64,
+    pub total: u64,
+}
+
+// 只读抽样，不将候选键名带回 WebView。Cluster 按主节点大小加权。
+async fn estimate_memory(ctx: &ScopeCtx, protected: bool) -> Result<MemoryEstimate, String> {
+    let limit = if protected { 256 } else { 1024 };
+    let ctl = JobCtl::new(if protected { 2000 } else { 30000 });
+    let mut result = MemoryEstimate { bytes: 0, samples: 0, total: 0 };
+    if ctx.masters.is_empty() { return Err("未发现可用主节点".into()); }
+    for (_, mut con) in ctx.masters.clone() {
+        let n = redis::cmd("DBSIZE").query_async::<u64>(&mut con).await
+            .map_err(|_| "无法读取 DB 大小")?;
+        if n == 0 { continue; }
+        let count = (limit / ctx.masters.len()).max(1).min(n as usize);
+        let mut pipe = redis::pipe();
+        for _ in 0..count { pipe.cmd("RANDOMKEY"); }
+        ctl.acquire(count as u64).await?;
+        let picks: Vec<Option<Vec<u8>>> = pipe.query_async(&mut con).await
+            .map_err(|_| "无法随机抽样，请检查 RANDOMKEY 权限")?;
+        let keys: HashSet<_> = picks.into_iter().flatten().collect();
+        let (mut sum, mut valid) = (0u128, 0u64);
+        for batch in key_batches(keys.into_iter().collect(), tuning(ctl.limit_per_sec as u32).batch) {
+            for row in memory_only(&con, batch, 5, &ctl).await? {
+                if row.memory_ok { sum += row.rec.bytes as u128; valid += 1; }
+            }
+        }
+        if valid == 0 { return Err("没有有效内存样本".into()); }
+        result.samples += valid;
+        result.total += n;
+        result.bytes = result.bytes.saturating_add((sum * n as u128 / valid as u128).min(u64::MAX as u128) as u64);
+    }
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn estimate_db_memory(
+    state: State<'_, RedisState>, scope: super::scope::Scope, protected: bool,
+) -> Result<MemoryEstimate, String> {
+    let ctx = scope.resolve(&state).await?;
+    estimate_memory(&ctx, protected).await
+}
+
 /// 对一批 Key 做两轮 Pipeline 采样。返回 Err 表示整批样本失效（重试也计费）。
 async fn sample_keys(
     con: &MultiplexedConnection,
@@ -558,10 +644,11 @@ async fn sample_keys(
     ctl: &JobCtl,
 ) -> Result<Vec<SampledKey>, String> {
     let mut out: Vec<SampledKey> = Vec::with_capacity(keys.len());
-    for chunk in keys.chunks(META_CHUNK) {
+    let chunk_size = (tuning(ctl.limit_per_sec as u32).batch / 3).min((ctl.limit_per_sec as usize / 3).max(1));
+    for chunk in keys.chunks(chunk_size) {
         let memory_on = ctl.memory_enabled.load(Ordering::SeqCst);
         let cmds_per_key = if memory_on { 3 } else { 2 };
-        ctl.acquire((chunk.len() * cmds_per_key) as u64).await;
+        ctl.acquire((chunk.len() * cmds_per_key) as u64).await?;
         let mut pipe = redis::pipe();
         for k in chunk {
             pipe.cmd("TYPE").arg(k.as_slice());
@@ -636,7 +723,7 @@ async fn sample_keys(
             if pttl == -2 {
                 vanished = true;
             }
-            let failed = !vanished && ty != "none" && !ty.is_empty() && memory_on && !memory_ok && memory.is_none();
+            let failed = !vanished && !memory_ok && ctl.memory_enabled.load(Ordering::SeqCst);
             stages.push(Stage { key: k.clone(), ty, pttl, memory, memory_ok, vanished, failed });
         }
 
@@ -649,8 +736,8 @@ async fn sample_keys(
             .collect();
         let mut logical_vals: HashMap<usize, i64> = HashMap::new();
         let mut logical_fail: HashMap<usize, String> = HashMap::new();
-        for lchunk in need_logical.chunks(LOGICAL_CHUNK) {
-            ctl.acquire(lchunk.len() as u64).await;
+        for lchunk in need_logical.chunks(tuning(ctl.limit_per_sec as u32).batch) {
+            ctl.acquire(lchunk.len() as u64).await?;
             let mut lpipe = redis::pipe();
             for &i in lchunk {
                 let s = &stages[i];
@@ -706,6 +793,7 @@ async fn sample_keys(
             if let Some(msg) = logical_fail.get(&i) {
                 if is_wrongtype(msg) {
                     // WRONGTYPE：重查一次 TYPE 后标变化
+                    ctl.acquire(1).await?;
                     let mut recheck = con.clone();
                     let retyped: String = redis::cmd("TYPE")
                         .arg(s.key.as_slice())
@@ -733,21 +821,21 @@ async fn sample_keys(
     Ok(out)
 }
 
-async fn scan_page(con: &mut MultiplexedConnection, cursor: u64, pattern: &str) -> Result<(u64, Vec<Vec<u8>>), String> {
+async fn scan_page(con: &mut MultiplexedConnection, cursor: u64, pattern: &str, count: usize) -> Result<(u64, Vec<Vec<u8>>), String> {
     let mut cmd = redis::cmd("SCAN");
     cmd.arg(cursor);
     if pattern != "*" {
         cmd.arg("MATCH").arg(pattern);
     }
-    cmd.arg("COUNT").arg(SCAN_COUNT);
+    cmd.arg("COUNT").arg(count);
     cmd.query_async(con).await.map_err(|e| e.to_string())
 }
 
 // ─── 任务控制 ────────────────────────────────────────────────────────────────
 
 struct RateState {
-    window: Instant,
-    used: u64,
+    updated: Instant,
+    tokens: f64,
 }
 
 struct JobCtl {
@@ -770,7 +858,7 @@ impl JobCtl {
             memory_enabled: AtomicBool::new(true),
             note: StdMutex::new(None),
             notify: Notify::new(),
-            rate: tokio::sync::Mutex::new(RateState { window: Instant::now(), used: 0 }),
+            rate: tokio::sync::Mutex::new(RateState { updated: Instant::now(), tokens: 0.0 }),
             limit_per_sec: limit_per_sec.max(1) as u64,
             slow_down: AtomicBool::new(false),
         }
@@ -831,36 +919,28 @@ impl JobCtl {
         }
     }
 
-    /// 1 秒窗口限速；重试同样计费。
-    async fn acquire(&self, commands: u64) {
+    // 平滑补充命令额度。低于一批的速率也能积累到一批，不会永久等待。
+    async fn acquire(&self, commands: u64) -> Result<(), String> {
         loop {
-            if self.cancelled() {
-                return;
-            }
-            // 暂停期间不派发新命令（包括在途小块里尚未发出的后续 Pipeline）
-            if self.is_paused() && !self.wait_if_paused().await {
-                return;
+            if !self.wait_if_paused().await {
+                return Err("任务已取消".into());
             }
             let wait = {
                 let mut st = self.rate.lock().await;
-                let elapsed = st.window.elapsed();
-                if elapsed >= Duration::from_secs(1) {
-                    st.window = Instant::now();
-                    st.used = 0;
+                let speed = self.limit_per_sec as f64 / if self.slow_down.load(Ordering::Relaxed) { 4.0 } else { 1.0 };
+                let budget = (speed * 0.05).max(commands as f64);
+                st.tokens = (st.tokens + st.updated.elapsed().as_secs_f64() * speed).min(budget);
+                st.updated = Instant::now();
+                if st.tokens >= commands as f64 {
+                    st.tokens -= commands as f64;
+                    return Ok(());
                 }
-                if st.used + commands <= self.limit_per_sec {
-                    st.used += commands;
-                    None
-                } else {
-                    Some(Duration::from_secs(1).saturating_sub(elapsed))
-                }
+                (commands as f64 - st.tokens) / speed
             };
-            match wait {
-                None => return,
-                Some(d) => tokio::time::sleep(d.min(Duration::from_millis(200))).await,
-            }
+            tokio::time::sleep(Duration::from_secs_f64(wait.min(0.1))).await;
         }
     }
+
 }
 
 // ─── 单个 DB 子任务 ───────────────────────────────────────────────────────────
@@ -872,7 +952,6 @@ struct Accum {
     store: Option<Arc<IndexStore>>,
     memory_budget: u64,
     full: bool,
-    use_redb: bool,
     scanned: u64,
     unique: u64,
     measured: u64,
@@ -903,7 +982,6 @@ impl Accum {
             store,
             memory_budget: req.memory_budget_bytes.unwrap_or(DEFAULT_MEMORY_BUDGET),
             full: req.mode == "full",
-            use_redb: redb_db.is_some(),
             scanned: 0,
             unique: 0,
             measured: 0,
@@ -927,7 +1005,7 @@ impl Accum {
         }
         let sample = Sample { key: rec.key.clone(), bytes: rec.bytes, ty: rec.ty, no_ttl: rec.no_ttl };
         self.tree.insert(&sample);
-        self.top.offer(&sample);
+        if memory_ok { self.top.offer(&sample); }
     }
 
     /// 去重并写入索引；返回 Err(原因) 时表示内存预算不足（部分记录已接受，保留）。
@@ -939,20 +1017,24 @@ impl Accum {
                     records.iter().filter(|s| !s.vanished && !s.failed).map(|s| (&s.rec, s.memory_ok)).collect();
                 let mut write = db.begin_write().map_err(|e| format!("写入临时索引失败：{}", e))?;
                 {
-                    let mut seen = write.open_table(TBL_SEEN).map_err(|e| format!("打开索引表失败：{}", e))?;
-                    let mut sorted = if self.full && self.store.is_some() {
-                        Some(write.open_table(TBL_SORTED).map_err(|e| format!("打开索引表失败：{}", e))?)
-                    } else {
-                        None
-                    };
-                    for (rec, memory_ok) in ok_recs {
-                        if seen.insert(rec.key.as_slice(), ()).map_err(|e| format!("去重写入失败：{}", e))?.is_some() {
-                            continue;
+                    if self.full && self.store.is_some() {
+                        let mut keys = write.open_table(TBL_KEYS).map_err(|e| e.to_string())?;
+                        let mut rows = write.open_table(TBL_ROWS).map_err(|e| e.to_string())?;
+                        for (rec, memory_ok) in ok_recs {
+                            if keys.get(rec.key.as_slice()).map_err(|e| e.to_string())?.is_some() {
+                                continue;
+                            }
+                            let id = u32::try_from(self.unique).map_err(|_| "索引超出行号范围")?;
+                            keys.insert(rec.key.as_slice(), id).map_err(|e| e.to_string())?;
+                            rows.insert(id, encode_record(rec).as_slice()).map_err(|e| e.to_string())?;
+                            self.accept_unique(rec, memory_ok);
                         }
-                        self.accept_unique(rec, memory_ok);
-                        if let Some(t) = sorted.as_mut() {
-                            let sk = sorted_key(rec.bytes, &rec.key);
-                            t.insert(sk.as_slice(), encode_record_value(rec).as_slice()).map_err(|e| format!("索引写入失败：{}", e))?;
+                    } else {
+                        let mut seen = write.open_table(TBL_SEEN).map_err(|e| e.to_string())?;
+                        for (rec, memory_ok) in ok_recs {
+                            if seen.insert(rec.key.as_slice(), ()).map_err(|e| e.to_string())?.is_none() {
+                                self.accept_unique(rec, memory_ok);
+                            }
                         }
                     }
                 }
@@ -1011,7 +1093,7 @@ fn sync_report(report: &mut DbReport, acc: &Accum, started: Instant, ctl: &JobCt
     report.bytes = acc.bytes;
     report.memory_complete = acc.all_memory_ok && ctl.memory_enabled.load(Ordering::SeqCst);
     report.count_complete = !report.errors.iter().any(|e| e.contains("SCAN 失败"));
-    report.detail_complete = acc.detail_incomplete == 0 && report.errors.is_empty();
+    report.detail_complete = report.count_complete && acc.detail_incomplete == 0 && acc.failed == 0;
     report.elapsed_ms = started.elapsed().as_millis() as u64;
     report.rate = if report.elapsed_ms > 0 { acc.unique as f64 / (report.elapsed_ms as f64 / 1000.0) } else { 0.0 };
 }
@@ -1024,7 +1106,7 @@ async fn run_db(
     db: i64,
     ctx: ScopeCtx,
     req: &AnalysisRequest,
-    ctl: &JobCtl,
+    ctl: &Arc<JobCtl>,
     index_dir: &PathBuf,
     on_progress: &(dyn Fn(&DbReport) + Send + Sync),
 ) -> (DbReport, Option<Arc<IndexStore>>) {
@@ -1053,13 +1135,12 @@ async fn run_db(
         note: None,
     };
 
-    let mut total = 0u64;
+    let mut total = Some(0u64);
     for (_, mut c) in ctx.masters.clone() {
-        if let Ok(n) = redis::cmd("DBSIZE").query_async::<u64>(&mut c).await {
-            total += n;
-        }
+        let size = redis::cmd("DBSIZE").query_async::<u64>(&mut c).await.ok();
+        total = total.zip(size).map(|(sum, keys)| sum.saturating_add(keys));
     }
-    report.total_at_start = Some(total);
+    report.total_at_start = total;
 
     // 索引存储
     let full = req.mode == "full";
@@ -1091,175 +1172,176 @@ async fn run_db(
 
     let mut acc = Accum::new(req, store.clone(), redb_db.clone());
 
-    // 独立探测连接与延迟监控
-    let threshold = req.latency_threshold_ms.unwrap_or(200).max(1);
-    let probe_con = open_scope_probe(&ctx, db).await.ok();
-    let mut baseline_ms: Option<f64> = None;
-    let mut high_windows = 0u32;
-    let mut last_probe = Instant::now();
-
-    let mut node_cursors: Vec<u64> = vec![0; ctx.masters.len()];
-    let mut node_done: Vec<bool> = vec![false; ctx.masters.len()];
-    let pattern = if req.pattern.trim().is_empty() { "*".to_string() } else { req.pattern.clone() };
+    let settings = tuning(req.commands_per_second);
+    let pattern = if req.pattern.trim().is_empty() { "*" } else { &req.pattern };
     let mut last_emit = Instant::now();
     let mut cancelled = false;
     let mut epoch_lost = false;
-
-    'outer: loop {
-        if ctl.cancelled() {
-            cancelled = true;
-            break;
-        }
-        if ctl.is_paused() {
-            // 暂停时先发布当前部分结果，让 get_analysis 能对账到运行中的 DB 进度
-            sync_report(&mut report, &acc, started, ctl);
-            report.note = ctl.take_note();
-            on_progress(&report);
-        }
-        if !ctl.wait_if_paused().await {
-            cancelled = true;
-            break;
-        }
-        // 连接代次 / 存在性校验
-        {
-            let conns = connections.lock().await;
-            let valid = conns.get(conn_id).is_some_and(|e| e.epoch == job_epoch);
-            if !valid {
-                report.errors.push("连接已断开或重连（代次变化），任务已停止并保留部分结果".to_string());
-                report.detail_complete = false;
-                ctl.cancel();
-                epoch_lost = true;
-                cancelled = true;
-                break;
+    let probe = open_scope_probe(&ctx, db).await.ok();
+    let ping = |mut c: MultiplexedConnection| async move {
+        let now = Instant::now();
+        redis::cmd("PING").query_async::<String>(&mut c).await.ok().map(|_| now.elapsed().as_secs_f64() * 1000.0)
+    };
+    let baseline = match probe.clone() { Some(c) => ping(c).await, None => None };
+    let tolerance = req.latency_threshold_ms.unwrap_or(35).max(1) as f64;
+    let mut ticker = tokio::time::interval(Duration::from_millis(750));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticker.tick().await;
+    // 探测与流水线并行。跨地域 PING 等待期间继续处理 SCAN 和内存回复。
+    let probes = stream::unfold((ticker, probe), |(mut ticker, probe)| async move {
+        ticker.tick().await;
+        let latency = match probe.clone() {
+            Some(c) => ping(c).await.unwrap_or(f64::INFINITY),
+            None => f64::INFINITY,
+        };
+        Some((latency, (ticker, probe)))
+    });
+    tokio::pin!(probes);
+    let mut high = 0;
+    if ctx.masters.is_empty() { report.errors.push("SCAN 失败：没有可用主节点".into()); }
+    'nodes: for (node, source) in &ctx.masters {
+        // SCAN 和读内存各用独立连接。大批量通过多路复用保持有限在途数。
+        // 专用连接复用原有认证、SSH 和 TLS 设置，不切换浏览连接的 DB。
+        let open_reader = || async {
+            if ctx.entry.mode == "cluster" {
+                crate::redis_client::connect_master_node(node, &ctx.entry.seed_hosts, &ctx.entry.link).await
+            } else {
+                open_scope_probe(&ctx, db).await
             }
+        };
+        let readers: Vec<_> = futures::future::join_all((0..settings.parallel.min(4)).map(|_| open_reader()))
+            .await.into_iter().flatten().collect();
+        if readers.is_empty() {
+            report.errors.push("无法建立分析专用连接，请检查连接数限制".into());
+            break;
         }
-        // 延迟探测
-        if let Some(p) = &probe_con {
-            if last_probe.elapsed() >= Duration::from_millis(500) {
-                last_probe = Instant::now();
-                let mut c = p.clone();
-                let t = Instant::now();
-                let ok = redis::cmd("PING").query_async::<String>(&mut c).await.is_ok();
-                let ms = t.elapsed().as_secs_f64() * 1000.0;
-                if ok {
-                    let base = *baseline_ms.get_or_insert_with(|| ms.max(0.05));
-                    if ms > base * 4.0 + threshold as f64 {
-                        high_windows += 1;
-                        if high_windows >= 3 {
-                            ctl.pause(Some(format!(
-                                "探测延迟持续偏高（{:.1} ms，基线 {:.1} ms），已自动暂停以保护实例",
-                                ms, base
-                            )));
-                            continue;
-                        }
-                    } else if ms > base * 2.0 + threshold as f64 {
-                        high_windows += 1;
-                        if high_windows >= 3 {
-                            ctl.slow_down.store(true, Ordering::SeqCst);
-                        }
-                    } else {
-                        high_windows = 0;
-                    }
+        let limit = if full { (settings.batch / 3).min((req.commands_per_second as usize / 3).max(1)) }
+                    else { settings.batch.min(req.commands_per_second.max(1) as usize) };
+        let scan_ctl = ctl.clone();
+        let glob = pattern.to_owned();
+        let pages = stream::unfold((Some(0u64), source.clone()), move |(cursor, mut c)| {
+            let ctl = scan_ctl.clone();
+            let pattern = glob.clone();
+            async move {
+                let cursor = cursor?;
+                if ctl.acquire(1).await.is_err() { return None; }
+                let count = if ctl.slow_down.load(Ordering::Relaxed) { 256 } else { settings.count };
+                match scan_page(&mut c, cursor, &pattern, count).await {
+                    Ok((next, keys)) => Some((Ok(keys), ((next != 0).then_some(next), c))),
+                    Err(e) => Some((Err(format!("SCAN 失败：{}", e)), (None, c))),
                 }
             }
-        }
-        if ctl.slow_down.load(Ordering::SeqCst) {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-
-        for node_idx in 0..ctx.masters.len() {
-            if node_done[node_idx] {
+        });
+        let batches = pages.flat_map(move |page| {
+            let work = match page {
+                Ok(keys) if keys.is_empty() => vec![Ok(Vec::new())],
+                Ok(keys) => key_batches(keys, limit).into_iter().map(Ok).collect(),
+                Err(e) => vec![Err(e)],
+            };
+            stream::iter(work)
+        });
+        let mut seq = 0;
+        let sample_ctl = ctl.clone();
+        let sample_count = req.samples;
+        let results = batches.map(move |batch| {
+            let ctl = sample_ctl.clone();
+            let c = readers[seq % readers.len()].clone();
+            seq += 1;
+            async move {
+                let keys = batch?;
+                let n = keys.len();
+                if n == 0 { return Ok((0, Ok(Vec::new()))); }
+                let samples = if full {
+                    sample_keys(&c, &keys, sample_count, &ctl).await
+                } else {
+                    memory_only(&c, keys, sample_count, &ctl).await
+                };
+                Ok::<_, String>((n, samples))
+            }
+        }).buffered(settings.parallel);
+        tokio::pin!(results);
+        loop {
+            if ctl.cancelled() { cancelled = true; break 'nodes; }
+            if !connections.lock().await.get(conn_id).is_some_and(|e| e.epoch == job_epoch) {
+                report.errors.push("连接已断开或重连，停止分析".into());
+                epoch_lost = true;
+                break 'nodes;
+            }
+            if ctl.is_paused() {
+                sync_report(&mut report, &acc, started, ctl);
+                report.state = "paused".into();
+                report.note = ctl.take_note();
+                on_progress(&report);
+                // 暂停期间也必须检测断开或重连。
+                let _ = tokio::time::timeout(Duration::from_secs(1), ctl.wait_if_paused()).await;
                 continue;
             }
-            if ctl.cancelled() {
-                cancelled = true;
-                break 'outer;
-            }
-            let (_, con) = &ctx.masters[node_idx];
-            let mut scan_con = con.clone();
-            ctl.acquire(1).await;
-            let (next, keys) = match scan_page(&mut scan_con, node_cursors[node_idx], &pattern).await {
-                Ok(r) => r,
-                Err(e) => {
-                    report.errors.push(format!("SCAN 失败：{}", e));
-                    report.count_complete = false;
-                    node_done[node_idx] = true;
+            report.state = "running".into();
+            let result = tokio::select! {
+                next = results.next() => next,
+                latency = probes.next() => {
+                    if let (Some(latency), Some(base)) = (latency, baseline) {
+                        if latency > base * 1.5 + tolerance {
+                            high += 1;
+                            ctl.slow_down.store(true, Ordering::Relaxed);
+                            ctl.set_note("探测延迟升高，已降速至 25%".into());
+                            if high >= 3 {
+                                ctl.pause(Some("延迟持续偏高，已暂停保护实例。可手动继续。".into()));
+                                high = 0;
+                            }
+                        } else {
+                            high = 0;
+                            if ctl.slow_down.swap(false, Ordering::Relaxed) && !ctl.is_paused() {
+                                *ctl.note.lock().unwrap() = None;
+                            }
+                        }
+                    }
                     continue;
                 }
             };
-            node_cursors[node_idx] = next;
-            if next == 0 {
-                node_done[node_idx] = true;
-            }
-            // 一个 SCAN 页最多 500 个 Key，拆成小批处理：进度最多 250ms 推送一次，取消与预算暂停更及时；
-            // 批量大小不影响结果（全量去重）。
-            const WORK_CHUNK: usize = 126;
-            for chunk in keys.chunks(WORK_CHUNK) {
-                if ctl.cancelled() {
-                    cancelled = true;
-                    break 'outer;
-                }
-                if ctl.is_paused() {
-                    sync_report(&mut report, &acc, started, ctl);
-                    report.note = ctl.take_note();
-                    on_progress(&report);
-                }
-                if !ctl.wait_if_paused().await {
-                    cancelled = true;
-                    break 'outer;
-                }
-                acc.scanned += chunk.len() as u64;
-                match sample_keys(con, chunk, req.samples, ctl).await {
-                    Ok(samples) => {
-                        let mut raw_vanished = 0u64;
-                        let mut raw_failed = 0u64;
-                        let mut raw_detail_failed = 0u64;
-                        for s in &samples {
-                            if s.vanished {
-                                raw_vanished += 1;
-                            } else if s.failed {
-                                raw_failed += 1;
-                            } else if s.detail_failed {
-                                raw_detail_failed += 1;
-                            }
+            if ctl.cancelled() { cancelled = true; break 'nodes; }
+            let Some(result) = result else { break };
+            match result {
+                Ok((n, result)) => {
+                    acc.scanned += n as u64;
+                    let samples = match result {
+                        Ok(rows) => rows,
+                        Err(e) => {
+                            acc.failed += n as u64;
+                            acc.all_memory_ok = false;
+                            report.errors.push(e);
+                            break 'nodes;
                         }
-                        acc.vanished += raw_vanished;
-                        acc.failed += raw_failed;
-                        acc.detail_incomplete += raw_detail_failed;
-                        if let Err(msg) = acc.insert_batch(&samples) {
-                            report.errors.push(msg.clone());
-                            ctl.pause(Some(msg));
-                            report.note = ctl.take_note();
-                            break 'outer;
-                        }
+                    };
+                    for s in &samples {
+                        if s.vanished { acc.vanished += 1; }
+                        else if s.failed { acc.failed += 1; acc.all_memory_ok = false; }
+                        else if s.detail_failed { acc.detail_incomplete += 1; }
                     }
-                    Err(e) => {
-                        if ctl.cancelled() {
-                            cancelled = true;
-                            break 'outer;
-                        }
-                        report.errors.push(e);
-                        acc.failed += chunk.len() as u64;
-                        acc.detail_incomplete += chunk.len() as u64;
-                        acc.all_memory_ok = false;
+                    if let Err(msg) = acc.insert_batch(&samples) {
+                        report.errors.push(msg.clone());
+                        report.note = Some(msg);
+                        break 'nodes;
                     }
                 }
-                if last_emit.elapsed() >= PROGRESS_EVERY {
-                    last_emit = Instant::now();
-                    sync_report(&mut report, &acc, started, ctl);
-                    on_progress(&report);
+                Err(e) => {
+                    report.errors.push(e);
+                    acc.all_memory_ok = false;
+                    break 'nodes;
                 }
             }
-        }
-        if node_done.iter().all(|d| *d) {
-            break;
+            if last_emit.elapsed() >= PROGRESS_EVERY {
+                last_emit = Instant::now();
+                sync_report(&mut report, &acc, started, ctl);
+                report.note = ctl.take_note();
+                on_progress(&report);
+            }
         }
     }
+    cancelled |= ctl.cancelled();
 
     // 收尾
-    if acc.budget_paused && report.note.is_none() {
-        report.note = ctl.take_note();
-    }
+    if !acc.budget_paused { report.note = ctl.take_note(); }
     report.scanned = acc.scanned;
     report.unique = acc.unique;
     report.measured = acc.measured;
@@ -1267,8 +1349,9 @@ async fn run_db(
     report.failed = acc.failed;
     report.bytes = acc.bytes;
     report.memory_complete = acc.all_memory_ok && ctl.memory_enabled.load(Ordering::SeqCst);
-    report.count_complete = !cancelled && !report.errors.iter().any(|e| e.contains("SCAN 失败"));
-    report.detail_complete = acc.detail_incomplete == 0 && report.errors.is_empty();
+    report.count_complete = !cancelled && report.errors.is_empty();
+    report.memory_complete &= report.count_complete;
+    report.detail_complete = report.count_complete && acc.detail_incomplete == 0 && acc.failed == 0;
     report.tree = Some(acc.tree.report());
     report.top_keys = acc.top.sorted();
     report.errors.extend(acc.errors.clone());
@@ -1283,16 +1366,10 @@ async fn run_db(
     } else {
         "partial".into()
     };
-    if let Some(s) = &store {
-        if let IndexStore::Memory(m) = &**s {
-            if let Ok(mut rows) = m.lock() {
-                rows.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.key.cmp(&b.key)));
-            }
-        }
-    }
     report.elapsed_ms = started.elapsed().as_millis() as u64;
     report.rate = if report.elapsed_ms > 0 { acc.unique as f64 / (report.elapsed_ms as f64 / 1000.0) } else { 0.0 };
     report.finished_at = Some(now_ms().to_string());
+    on_progress(&report);
     (report, store)
 }
 
@@ -1318,7 +1395,7 @@ struct AnalysisJob {
     index_dir: PathBuf,
     export_dir: PathBuf,
     snap: StdMutex<JobSnapshot>,
-    index_store: StdMutex<HashMap<i64, Arc<IndexStore>>>,
+    index_store: StdMutex<HashMap<i64, Arc<DetailIndex>>>,
 }
 
 impl AnalysisJob {
@@ -1372,15 +1449,19 @@ pub async fn start_analysis<R: tauri::Runtime>(
     jobs: State<'_, AnalysisState>,
     request: AnalysisRequest,
 ) -> Result<u64, String> {
+    if !(1..=1_000_000).contains(&request.commands_per_second) || !(1..=100).contains(&request.samples) {
+        return Err("无效的命令速率或采样数".into());
+    }
     if !matches!(request.mode.as_str(), "memory" | "full") {
         return Err("未知分析模式".to_string());
     }
-    let ctx0 = state.resolve_scope(&request.connection_id, &request.connection_epoch, 0).await?;
+    let ctx0 = state.resolve_scope(
+        &request.connection_id, &request.connection_epoch, request.dbs.first().copied().unwrap_or(0),
+    ).await?;
     let is_cluster = ctx0.entry.mode == "cluster";
     drop(ctx0);
-    let mut dbs: Vec<i64> = request.dbs.clone();
-    dbs.sort_unstable();
-    dbs.dedup();
+    let mut seen = HashSet::new();
+    let mut dbs: Vec<i64> = request.dbs.iter().copied().filter(|db| seen.insert(*db)).collect();
     if is_cluster {
         if dbs.iter().any(|d| *d != 0) {
             return Err("Redis Cluster 仅支持 DB0".to_string());
@@ -1427,6 +1508,10 @@ pub async fn start_analysis<R: tauri::Runtime>(
     });
     {
         let mut map = jobs.jobs.lock().map_err(|_| "分析状态锁异常".to_string())?;
+        if map.values().any(|j| j.conn_id == req.connection_id && j.epoch == req.connection_epoch
+            && !j.ctl.cancelled() && j.snap.lock().unwrap().finished_at.is_none()) {
+            return Err("该连接已有分析任务".into());
+        }
         map.insert(id, job.clone());
     }
 
@@ -1437,7 +1522,7 @@ pub async fn start_analysis<R: tauri::Runtime>(
     tauri::async_runtime::spawn(async move {
         let job = job;
         let mut dbs_remaining: Vec<i64> = req.dbs.clone();
-        let mut final_state = "completed".to_string();
+        let final_state;
         let mut overall_error: Option<String> = None;
         let mut reports: Vec<DbReport> = Vec::new();
         let mut stop_remaining = false;
@@ -1457,6 +1542,7 @@ pub async fn start_analysis<R: tauri::Runtime>(
                 Err(e) => {
                     let rep = failed_report(db, vec![e.clone()]);
                     overall_error = Some(e);
+                    job.snap.lock().unwrap().reports.insert(db, rep.clone());
                     reports.push(rep);
                     stop_remaining = true;
                     continue;
@@ -1495,7 +1581,8 @@ pub async fn start_analysis<R: tauri::Runtime>(
                     };
                     let _ = app3.emit(EVENT, &p);
                     if let Ok(mut s) = job3.snap.lock() {
-                        s.reports.insert(rep.db, rep.clone());
+                        if job3.ctl.is_paused() { s.state = "paused".into(); }
+                        if rep.finished_at.is_none() { s.reports.insert(rep.db, rep.clone()); }
                     }
                 };
                 run_db(job3.id, &epoch, &conns3, &conn_id, db, ctx, &req3, &ctl3, &index_dir3, &emit_report).await
@@ -1506,7 +1593,7 @@ pub async fn start_analysis<R: tauri::Runtime>(
             };
             if let Some(store) = store {
                 if let Ok(mut s) = job.index_store.lock() {
-                    s.insert(db, store);
+                    s.insert(db, Arc::new(DetailIndex::new(store)));
                 }
             }
             if rep.state == "paused" {
@@ -1715,31 +1802,8 @@ fn record_to_row(rec: &RawRecord) -> DetailRow {
     }
 }
 
-fn matches_filter(rec: &RawRecord, key_type: Option<&str>, min_bytes: Option<u64>) -> bool {
-    if let Some(t) = key_type {
-        if !t.is_empty() && t != "all" && TYPES[rec.ty as usize] != t {
-            return false;
-        }
-    }
-    if let Some(min) = min_bytes {
-        if rec.bytes < min {
-            return false;
-        }
-    }
-    true
-}
-
-fn collect_all(store: &IndexStore) -> Vec<RawRecord> {
-    let mut all = Vec::new();
-    walk_index(store, |rec| {
-        all.push(rec.clone());
-        true
-    });
-    all
-}
-
 #[tauri::command]
-pub fn analysis_page(
+pub async fn analysis_page(
     jobs: State<'_, AnalysisState>,
     job_id: u64,
     db: i64,
@@ -1749,108 +1813,20 @@ pub fn analysis_page(
     page_size: Option<usize>,
     page_token: Option<String>,
 ) -> Result<DetailPage, String> {
-    let map = jobs.jobs.lock().map_err(|_| "分析状态锁异常".to_string())?;
-    let job = map.get(&job_id).ok_or_else(|| "任务不存在或已释放".to_string())?.clone();
-    drop(map);
+    let job = {
+        let map = jobs.jobs.lock().map_err(|_| "分析状态锁异常".to_string())?;
+        map.get(&job_id).ok_or_else(|| "任务不存在或已释放".to_string())?.clone()
+    };
     let store = {
         let guard = job.index_store.lock().map_err(|_| "索引锁异常".to_string())?;
         guard.get(&db).cloned()
     };
     let store = store.ok_or_else(|| "该 DB 没有可用的明细索引（请使用“完整明细”模式、开启本地索引并保留任务）".to_string())?;
-    let sort = sort.unwrap_or_else(|| "mem_desc".into());
-    let page_size = page_size.unwrap_or(200).clamp(1, 500);
-    let kt_owned = key_type.unwrap_or_default();
-    let kt = if kt_owned.is_empty() { None } else { Some(kt_owned.as_str()) };
-
-    // 默认排序 + redb：按内存降序范围扫描，不把全部记录读入内存
-    if sort == "mem_desc" {
-        if let IndexStore::Redb(db) = &*store {
-            let skip_key = page_token.as_deref().and_then(|t| super::scope::b64_decode(t).ok()).filter(|b| b.len() >= 8);
-            let mut rows = Vec::new();
-            let mut total_matched = 0u64;
-            let mut total_bytes = 0u64;
-            let mut last_key: Option<Vec<u8>> = None;
-            let mut more_after_page = false;
-            let mut past_start = skip_key.is_none();
-            let Ok(txn) = db.begin_read() else {
-                return Err("读取本地索引失败".to_string());
-            };
-            let table = match txn.open_table(TBL_SORTED) {
-                Ok(t) => t,
-                // 空 DB 不会向 sorted 表写入任何记录，表可能尚未创建：返回空页而不是报错
-                Err(redb::TableError::TableDoesNotExist(_)) => {
-                    return Ok(DetailPage { rows: Vec::new(), next_token: None, total_matched: 0, total_bytes: 0 });
-                }
-                Err(_) => return Err("打开本地索引表失败".to_string()),
-            };
-            if let Ok(iter) = table.iter() {
-                for item in iter.flatten() {
-                    let (k, v) = item;
-                    let (k, v) = (k.value(), v.value());
-                    let sk = k.to_vec();
-                    let Some(rec) = decode_sorted(k, v) else { continue };
-                    if !matches_filter(&rec, kt, min_bytes) {
-                        continue;
-                    }
-                    // 合计始终针对整个筛选集合，不随翻页令牌缩小
-                    total_matched += 1;
-                    total_bytes += rec.bytes;
-                    if !past_start {
-                        if let Some(sk0) = &skip_key {
-                            if sk.as_slice() <= sk0.as_slice() {
-                                continue;
-                            }
-                        }
-                        past_start = true;
-                    }
-                    if rows.len() < page_size {
-                        rows.push(record_to_row(&rec));
-                        last_key = Some(sk);
-                    } else {
-                        more_after_page = true;
-                    }
-                }
-            }
-            let next_token = if more_after_page { last_key.map(|k| super::scope::b64_encode(&k)) } else { None };
-            return Ok(DetailPage { rows, next_token, total_matched, total_bytes });
-        }
-    }
-
-    // 其他排序（以及内存索引）：物化后排序分页
-    let mut all = collect_all(&store);
-    match sort.as_str() {
-        "mem_asc" => all.sort_by(|a, b| a.bytes.cmp(&b.bytes).then_with(|| a.key.cmp(&b.key))),
-        "key_asc" => all.sort_by(|a, b| a.key.cmp(&b.key)),
-        _ => all.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.key.cmp(&b.key))),
-    }
-    let offset = page_token
-        .as_deref()
-        .and_then(|t| super::scope::b64_decode(t).ok())
-        .and_then(|b| String::from_utf8(b).ok())
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(0)
-        .min(all.len());
-    let mut total_matched = 0u64;
-    let mut total_bytes = 0u64;
-    let mut rows = Vec::new();
-    let mut next_offset: Option<usize> = None;
-    for (i, rec) in all.iter().enumerate() {
-        if !matches_filter(rec, kt, min_bytes) {
-            continue;
-        }
-        total_matched += 1;
-        total_bytes += rec.bytes;
-        if i >= offset {
-            if rows.len() < page_size {
-                rows.push(record_to_row(rec));
-            } else if next_offset.is_none() {
-                next_offset = Some(i);
-            }
-        }
-    }
-    // 若最后一页刚好取满，下一页可能仍有匹配项：上循环中遇到下一个匹配时已设置 next_offset
-    let next_token = next_offset.map(|o| super::scope::b64_encode(o.to_string().as_bytes()));
-    Ok(DetailPage { rows, next_token, total_matched, total_bytes })
+    tauri::async_runtime::spawn_blocking(move || {
+        store.page(job_id, db, sort.as_deref().unwrap_or("mem_desc"),
+            key_type.as_deref().unwrap_or(""), min_bytes.unwrap_or(0),
+            page_size.unwrap_or(200).clamp(1, 500), page_token.as_deref())
+    }).await.map_err(|e| e.to_string())?
 }
 
 fn csv_field(s: &str) -> String {
@@ -1896,7 +1872,7 @@ pub async fn export_analysis(
     };
     let path_string = final_path.to_string_lossy().to_string();
     let result = tauri::async_runtime::spawn_blocking(move || -> Result<u64, String> {
-        let kt = if kt_owned.is_empty() { None } else { Some(kt_owned.as_str()) };
+        let selection = store.selection("mem_desc", &kt_owned, min_bytes.unwrap_or(0))?;
         if let Some(parent) = final_path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent).map_err(|e| format!("无法创建导出目录：{}", e))?;
@@ -1908,10 +1884,7 @@ pub async fn export_analysis(
         w.write_all("\u{feff}".as_bytes()).map_err(|e| e.to_string())?;
         writeln!(w, "key,key_b64,type,ttl,logical,unit,memoryBytes").map_err(|e| e.to_string())?;
         let mut n = 0u64;
-        walk_index(&store, |rec| {
-            if !matches_filter(rec, kt, min_bytes) {
-                return true;
-            }
+        store.visit(&selection.ids, |rec| {
             let ty = TYPES[rec.ty as usize];
             let logical = if rec.logical < 0 { String::new() } else { rec.logical.to_string() };
             let ttl = if rec.pttl_ms < 0 { String::new() } else { rec.pttl_ms.to_string() };
@@ -1925,12 +1898,10 @@ pub async fn export_analysis(
                 csv_field(unit_of(ty)),
                 rec.bytes
             );
-            if writeln!(w, "{}", line).is_err() {
-                return false;
-            }
+            writeln!(w, "{}", line).map_err(|e| e.to_string())?;
             n += 1;
-            true
-        });
+            Ok(())
+        })?;
         w.flush().map_err(|e| format!("写入导出文件失败：{}", e))?;
         Ok(n)
     })
@@ -2047,19 +2018,13 @@ mod tests {
     }
 
     #[test]
-    fn id_detection_and_sort_key() {
+    fn id_detection() {
         for id in ["123", "550e8400-e29b-41d4-a716-446655440000", "5f2b6c8e9a1d4e3f00aa11bb", "0"] {
             assert!(is_id_like(id.as_bytes()), "{id}");
         }
         for word in ["user", "v2", "deadbeef", "abcdefabcdefabcdef", "", "12a"] {
             assert!(!is_id_like(word.as_bytes()), "{word}");
         }
-        let k1 = sorted_key(100, b"b");
-        let k2 = sorted_key(100, b"c");
-        let k3 = sorted_key(50, b"a");
-        assert!(k1 < k2, "同内存按原始 Key 字节升序");
-        assert!(k1 < k3, "内存降序：100 B 排在 50 B 前");
-        assert!(sorted_key(100, b"a") < k1);
     }
 
     #[test]
@@ -2079,18 +2044,22 @@ mod tests {
             let IndexStore::Redb(db) = &store else { unreachable!() };
             let w = db.begin_write().unwrap();
             {
-                let mut t = w.open_table(TBL_SORTED).unwrap();
-                for r in &recs {
-                    t.insert(sorted_key(r.bytes, &r.key).as_slice(), encode_record_value(r).as_slice()).unwrap();
+                let mut keys = w.open_table(TBL_KEYS).unwrap();
+                let mut rows = w.open_table(TBL_ROWS).unwrap();
+                for (i, r) in recs.iter().enumerate() {
+                    keys.insert(r.key.as_slice(), i as u32).unwrap();
+                    rows.insert(i as u32, encode_record(r).as_slice()).unwrap();
                 }
             }
             w.commit().unwrap();
         }
+        let index = DetailIndex::new(Arc::new(store));
         let mut out = Vec::new();
-        walk_index(&store, |rec| {
+        index.visit(&index.selection("mem_desc", "", 0).unwrap().ids, |rec| {
             out.push((rec.key.clone(), rec.bytes));
-            true
-        });
+            Ok(())
+        }).unwrap();
+        drop(index);
         assert_eq!(out, vec![(b"b".to_vec(), 300), (b"a".to_vec(), 100), (b"c".to_vec(), 100)]);
         let _ = std::fs::remove_file(&path);
     }
@@ -2102,5 +2071,65 @@ mod tests {
         assert_eq!(csv_field("a\"b"), "\"a\"\"b\"");
         assert_eq!(csv_field("=SUM(A1)"), "'=SUM(A1)");
         assert_eq!(csv_field("@x"), "'@x");
+    }
+
+    #[test]
+    fn pipeline_limits_preserve_binary_keys_and_order() {
+        let keys = vec![vec![255, 0], vec![], vec![1; 260_000], vec![2; 4000], vec![3; 300_000]];
+        let batches = key_batches(keys.clone(), 2);
+        assert_eq!(batches.iter().map(Vec::len).collect::<Vec<_>>(), [2, 1, 1, 1]);
+        assert_eq!(batches.into_iter().flatten().collect::<Vec<_>>(), keys);
+        assert!(key_batches(Vec::new(), 1).is_empty());
+        assert_eq!(tuning(2000).parallel, 1);
+        assert!(tuning(80000).parallel > tuning(30000).parallel);
+    }
+
+    #[tokio::test]
+    async fn slow_rate_can_pay_for_a_batch_and_cancel_while_paused() {
+        let ctl = JobCtl::new(1);
+        ctl.rate.lock().await.updated = Instant::now() - Duration::from_secs(4);
+        tokio::time::timeout(Duration::from_secs(1), ctl.acquire(3)).await.unwrap().unwrap();
+        ctl.pause(None);
+        let (result, _) = tokio::join!(ctl.acquire(1), async { tokio::task::yield_now().await; ctl.cancel(); });
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "Run explicitly against the disposable DB7 dataset"]
+    async fn memory_readonly_bench() {
+        use crate::redis_client::Auth;
+        use crate::conn_options::ConnectOptions;
+        let target = std::env::var("REDISRUST_BENCH_ADDR").unwrap();
+        assert!(target.starts_with("127.0.0.1:"));
+        let auth = Auth::default();
+        let st = RedisState::new();
+        let options = ConnectOptions { read_only: true, db: 7, ..Default::default() };
+        st.connect_with_options("bench", "bench", &target, auth, options, Default::default()).await.unwrap();
+        let epoch = st.connections.lock().await["bench"].epoch.clone();
+        let ctx = st.resolve_scope("bench", &epoch, 7).await.unwrap();
+        let rate = std::env::var("REDISRUST_BENCH_RATE").unwrap_or_else(|_| "30000".into()).parse::<u32>().unwrap();
+        let req: AnalysisRequest = serde_json::from_value(serde_json::json!({
+            "connectionId":"bench", "connectionEpoch":epoch, "dbs":[7], "mode":"memory",
+            "commandsPerSecond":rate, "persistIndex":false
+        })).unwrap();
+        let start = Instant::now();
+        let estimate = estimate_memory(&ctx, false).await;
+        match estimate {
+            Ok(e) => println!("estimate keys={} valid={} bytes={} elapsed_ms={}", e.total, e.samples, e.bytes, start.elapsed().as_millis()),
+            Err(_) => println!("estimate not available"),
+        }
+        let ctl = Arc::new(JobCtl::new(rate));
+        let cb = |r: &DbReport| {
+            if r.state == "paused" { ctl.cancel(); }
+            println!("scan {} measured={} elapsed={}ms", r.state, r.measured, r.elapsed_ms);
+        };
+        let (r,store) = run_db(1,&epoch,&st.connections,"bench",7,ctx,&req,&ctl,&std::env::temp_dir(),&cb).await;
+        println!("state={} before={:?} scanned={} unique={} measured={} missing={} failed={} bytes={} elapsed_ms={} keys_per_s={} top={} errors={}",
+            r.state,r.total_at_start,r.scanned,r.unique,r.measured,r.vanished,r.failed,r.bytes,r.elapsed_ms,r.rate,r.top_keys.len(),r.errors.len());
+        assert_eq!(r.state,"completed");
+        assert!(store.is_none());
+        assert_eq!(r.measured,r.unique);
+        assert_eq!(r.bytes, r.tree.unwrap().bytes);
+        assert_eq!(r.measured, r.total_at_start.unwrap());
     }
 }

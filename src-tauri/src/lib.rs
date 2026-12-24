@@ -14,8 +14,9 @@ use redis_client::RedisState;
 use commands::connection::*;
 use commands::keys::*;
 use commands::bullmq::*;
-use commands::analysis::{analysis_page, control_analysis, export_analysis, get_analysis, release_analysis, start_analysis, AnalysisState};
+use commands::analysis::{estimate_db_memory, analysis_page, control_analysis, export_analysis, get_analysis, release_analysis, start_analysis, AnalysisState};
 use commands::browse::*;
+use commands::viewport::*;
 use commands::content_search::{read_content_batch, start_content_search, stop_content_search, ContentSearchState};
 use commands::scope::*;
 use commands::streams::{get_stream_entries, stream_add, stream_delete};
@@ -67,6 +68,7 @@ pub fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Bu
             get_stream_entries,
             stream_add,
             stream_delete,
+            estimate_db_memory,
             start_analysis,
             control_analysis,
             get_analysis,
@@ -79,6 +81,10 @@ pub fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Bu
             get_instance_overview,
             slowlog_get,
             browse_keys,
+            start_browse,
+            append_browse,
+            browse_window,
+            release_browse,
             get_key_meta_batch,
             get_key_detail_scoped,
             set_key_value_scoped,

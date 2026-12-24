@@ -9,6 +9,7 @@
     closeTab,
     togglePinTab,
     connRuntime,
+    patchRuntime,
     refreshConnectionInfo,
     ensureConnected,
     prefs,
@@ -19,11 +20,13 @@
     createKeyScoped,
     stopContentSearch,
     ensureDbTab,
+    prepareDbTab,
     updateDbTab,
     type WsTab,
   } from '$lib/stores/workspace';
-  import { savedConnections } from '$lib/stores/redis';
-  import { initAnalysisEvents } from '$lib/stores/analysis';
+  import { savedConnections, tauriInvoke } from '$lib/stores/redis';
+  import { liveCounts } from '$lib/stores/memoryPolicy';
+  import { initAnalysisEvents, analysisJobs } from '$lib/stores/analysis';
   import { notify } from '$lib/stores/toast';
   import { errorText } from '$lib/stores/toast';
   import Icons from '$lib/components/Icons.svelte';
@@ -86,6 +89,7 @@
     if (cur?.kind === 'db' && cur.connectionId) {
       const r = get(connRuntime)[cur.connectionId];
       if (r?.epoch) void ensureDbTab(cur.id);
+      else prepareDbTab(cur.id);
     }
   });
 
@@ -220,9 +224,16 @@
     managerOpen = true;
   }
 
-  async function onConnected() {
+  async function onConnected(id: string) {
     managerOpen = false;
     managerId = null;
+    // 从连接表单进入时同步新的连接代次，不依赖用户再次点击连接树。
+    try {
+      const epoch = await tauriInvoke<string>('connection_epoch', { connectionId: id });
+      if (get(connRuntime)[id]?.epoch === epoch) return;
+      patchRuntime(id, { epoch, dbs: null, overview: null, lastAnalysis: {} });
+      await refreshConnectionInfo(id, epoch);
+    } catch (e) { notify(errorText(e), 'error'); }
   }
 
   async function focusKeySearch() {
@@ -375,9 +386,13 @@
         {#if activeTab?.kind === 'home'}
           <Home onNewConnection={newConnection} />
         {:else if activeTab?.kind === 'db'}
-          <DbWorkspace tab={activeTab} onOpenCreate={() => openCreateFor(activeTab.id)} />
+          {#key activeTab.id}
+            <DbWorkspace tab={activeTab} onOpenCreate={() => openCreateFor(activeTab.id)} />
+          {/key}
         {:else if activeTab?.kind === 'memory'}
-          <MemoryAnalysisPage connectionId={activeTab.connectionId || ''} />
+          {#key activeTab.connectionId}
+            <MemoryAnalysisPage connectionId={activeTab.connectionId || ''} />
+          {/key}
         {:else if activeTab?.kind === 'console'}
           <ConsolePage tab={activeTab} />
         {:else if activeTab?.kind === 'slowlog'}
@@ -394,12 +409,20 @@
     {#if rt?.epoch && activeConnId}
       <span class="st-item"><i class="dot on"></i> 已连接</span>
       <span class="st-item">{savedConnections ? $savedConnections.find((c) => c.id === activeConnId)?.name || activeConnId : activeConnId}</span>
-      <span class="st-item">代次 #{rt.epoch}</span>
+      {@const analysis = $analysisJobs[activeConnId]}
+      {#if analysis?.sampling || (analysis?.jobId && !analysis.snapshot?.finishedAt)}
+        <button class="st-item analysis-link" on:click={openMemory}>
+          {analysis.sampling ? '内存抽样中' : analysis.snapshot?.state === 'paused' ? '内存分析已暂停' : '内存分析中'}
+          {#if !analysis.sampling && analysis.snapshot?.currentDb != null}
+            DB{analysis.snapshot.currentDb} · {(analysis.progress[analysis.snapshot.currentDb]?.measured ?? 0).toLocaleString()} keys
+          {/if}
+        </button>
+      {/if}
       {#if activeTab?.kind === 'db'}<span class="st-item">DB{activeTab.db ?? 0}</span>{/if}
       {#if rt.overview}
         <span class="st-item">v{rt.overview.version}</span>
         <span class="st-item">{rt.overview.mode === 'cluster' ? 'Cluster' : rt.overview.mode === 'sentinel' ? 'Sentinel' : '单机'} · {rt.overview.role}</span>
-        <span class="st-item">Key {rt.overview.dbSize.toLocaleString()}</span>
+        <span class="st-item">Key {Object.values(liveCounts(rt.dbs, rt.overview)).reduce((n, count) => n + count, 0).toLocaleString()}</span>
         <span class="st-item">内存 {fmtBytes(rt.overview.usedMemory)}</span>
         <span class="st-item">连接 {rt.overview.connectedClients}</span>
         {#if rt.overview.nodes > 1}<span class="st-item">节点 {rt.overview.nodes}</span>{/if}
@@ -510,6 +533,7 @@
 <Toaster />
 
 <style>
+  .analysis-link { color: var(--accent-text); cursor: pointer; background: transparent; border: none; font: inherit; }
   .ws {
     height: 100vh;
     display: grid;

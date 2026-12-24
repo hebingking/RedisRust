@@ -1,5 +1,6 @@
 pub mod analysis;
 pub mod browse;
+pub mod viewport;
 pub mod bullmq;
 pub mod connection;
 pub mod content_search;

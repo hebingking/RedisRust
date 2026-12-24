@@ -159,6 +159,7 @@ pub struct RedisState {
     pub active_id: Arc<Mutex<Option<String>>>,
     next_epoch: AtomicU64,
     pub(crate) scoped: ScopedCache,
+    pub(crate) browse: crate::commands::viewport::Registry,
 }
 
 fn conn_config() -> AsyncConnectionConfig {
@@ -587,6 +588,7 @@ impl RedisState {
             connections: Arc::new(Mutex::new(HashMap::new())),
             active_id: Arc::new(Mutex::new(None)),
             next_epoch: AtomicU64::new(1),
+            browse: Default::default(),
             scoped: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -638,7 +640,11 @@ impl RedisState {
             options: opened.options,
         };
 
-        self.connections.lock().await.insert(id.to_string(), entry);
+        {
+            let mut connections = self.connections.lock().await;
+            self.browse.invalidate(id).await;
+            connections.insert(id.to_string(), entry);
+        }
         // Only claim "active" when nothing is active yet. Several connections may be
         // opened in parallel; the UI picks the active one explicitly via set_active,
         // so a slow connect finishing late must not silently redirect commands.
@@ -674,6 +680,7 @@ impl RedisState {
         let e = conns.get_mut(id).ok_or_else(|| "Connection was closed".to_string())?;
         e.connection = RedisConnection::Standalone(con);
         e.db = db;
+        self.browse.invalidate(id).await;
         e.epoch = epoch;
         e.link = link;
         e.options.db = db;
@@ -710,6 +717,7 @@ impl RedisState {
     pub async fn disconnect(&self, id: &str) -> Result<(), String> {
         self.drop_scoped(id).await;
         let mut conns = self.connections.lock().await;
+        self.browse.invalidate(id).await;
         conns.remove(id);
         let mut active = self.active_id.lock().await;
         if active.as_deref() == Some(id) {

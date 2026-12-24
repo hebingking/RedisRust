@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import Icons from '$lib/components/Icons.svelte';
+  import Modal from '$lib/components/Modal.svelte';
   import {
     dbTabs,
     closeDetail,
@@ -80,6 +81,16 @@
   let localQuery = '';
   let localStats: { matches: number; lines: number; error: string; risky: boolean } | null = null;
 
+  // Stream 条目详情弹窗
+  interface StreamFieldDetail {
+    name: string;
+    raw: string;
+    /** 转义成功后的格式化 JSON；null 表示仍显示原文 */
+    json: string | null;
+    error: string;
+  }
+  let entryDetail: { id: string; fields: StreamFieldDetail[] } | null = null;
+
   $: if (keyReadyKey) {
     stringEdit = detail?.value.type === 'String' ? detail.value.data : '';
     stringError = '';
@@ -99,6 +110,7 @@
     localStats = null;
     searchQuery = '';
     searchMode = 'text';
+    entryDetail = null;
   }
 
   const VIEW_LABEL: Record<string, string> = {
@@ -212,6 +224,66 @@
     }
     renameOpen = false;
     await renameKeyScoped(tab.id, detail.keyB64, name);
+  }
+
+  // ─── Stream 条目详情 ────────────────────────────────────────────────────────
+
+  /** 将值解析为格式化 JSON，兼容被转义的一层或多层 JSON 文本（如 {\"a\":1}）。失败返回 null。 */
+  function prettyJson(raw: string): string | null {
+    let cur = raw.trim();
+    if (!cur) return null;
+    for (let level = 0; level < 3; level += 1) {
+      let v: unknown;
+      try {
+        v = JSON.parse(cur);
+      } catch {
+        // 值可能是被转义过的 JSON 文本，尝试按 JSON 字符串字面量还原一层
+        try {
+          cur = JSON.parse(`"${cur}"`) as string;
+        } catch {
+          return null;
+        }
+        continue;
+      }
+      if (typeof v === 'string') {
+        // 字符串字面量：仅当内容本身仍是 JSON 时才算成功，避免把普通文本误报为 JSON
+        try {
+          return JSON.stringify(JSON.parse(v), null, 2);
+        } catch {
+          return null;
+        }
+      }
+      return JSON.stringify(v, null, 2);
+    }
+    return null;
+  }
+
+  function openStreamEntry(id: string, fields: [string, string][]) {
+    entryDetail = {
+      id,
+      fields: fields.map(([name, raw]) => ({ name, raw, json: null, error: '' })),
+    };
+  }
+
+  function convertEntryField(idx: number) {
+    if (!entryDetail) return;
+    const target = entryDetail.fields[idx];
+    if (!target) return;
+    const formatted = prettyJson(target.raw);
+    entryDetail = {
+      ...entryDetail,
+      fields: entryDetail.fields.map((f, i) =>
+        i === idx ? { ...f, json: formatted, error: formatted === null ? '不是 JSON' : '' } : f,
+      ),
+    };
+  }
+
+  function restoreEntryField(idx: number) {
+    if (!entryDetail) return;
+    entryDetail = {
+      ...entryDetail,
+      fields: entryDetail.fields.map((f, i) => (i === idx ? { ...f, json: null, error: '' } : f)),
+    };
   }
 
   async function submitTtl() {
@@ -717,7 +789,13 @@
                           {:else if kind === 'stream'}
                             <tr>
                               <td class="mono w-idx">{hit.id}</td>
-                              <td class="mono wrap">{#each hit.fields || [] as [f, v]}<span class="pair"><b>{f}</b> = {v}</span>{/each}</td>
+                              <td class="mono fields-cell">
+                                <button class="fields-btn" title="点击查看详情" on:click={() => openStreamEntry(hit.id ?? '', hit.fields || [])}>
+                                  {#each hit.fields || [] as [f, v]}
+                                    <span class="pair-line"><b>{f}</b> = {v}</span>
+                                  {/each}
+                                </button>
+                              </td>
                             </tr>
                           {/if}
                         {/each}
@@ -871,7 +949,13 @@
                     {#each sd?.entries ?? [] as e (e.id)}
                       <tr>
                         <td class="mono w-idx">{e.id}</td>
-                        <td class="mono wrap">{#each e.fields as [f, v]}<span class="pair"><b>{f}</b> = {v}</span>{/each}</td>
+                        <td class="mono fields-cell">
+                          <button class="fields-btn" title="点击查看详情" on:click={() => openStreamEntry(e.id, e.fields)}>
+                            {#each e.fields as [f, v]}
+                              <span class="pair-line"><b>{f}</b> = {v}</span>
+                            {/each}
+                          </button>
+                        </td>
                       </tr>
                     {/each}
                   </tbody>
@@ -928,6 +1012,35 @@
         </table>
       {/if}
     </div>
+  {/if}
+
+  {#if entryDetail}
+    <Modal title="Stream 条目详情" width="min(820px, 94vw)" maxHeight="86vh" closeOnBackdrop onClose={() => (entryDetail = null)}>
+      <div class="entry-detail">
+        <div class="entry-id-row">
+          <span class="muted">条目 ID</span>
+          <span class="mono">{entryDetail.id}</span>
+          <button class="link-btn" on:click={() => entryDetail && copyText(entryDetail.id, '已复制条目 ID')}>复制</button>
+        </div>
+        {#each entryDetail.fields as f, i (i)}
+          <div class="entry-field">
+            <div class="entry-field-head">
+              <b class="mono">{f.name}</b>
+              <span class="muted">{f.raw.length.toLocaleString()} 字符</span>
+              <span class="spacer"></span>
+              {#if f.json !== null}
+                <button class="btn" on:click={() => restoreEntryField(i)}>查看原文</button>
+              {:else}
+                <button class="btn" on:click={() => convertEntryField(i)}>转义为 JSON</button>
+              {/if}
+              <button class="btn" on:click={() => copyText(f.json ?? f.raw, f.json !== null ? '已复制 JSON' : '已复制值')}>复制</button>
+            </div>
+            {#if f.error}<div class="entry-field-err">{f.error}</div>{/if}
+            <pre class="entry-val mono">{f.json ?? f.raw}</pre>
+          </div>
+        {/each}
+      </div>
+    </Modal>
   {/if}
 </div>
 
@@ -1016,8 +1129,17 @@
   .w-act { width: 104px; white-space: nowrap; }
   .idx-btn { border: none; background: transparent; color: var(--accent-text); cursor: pointer; font-family: var(--font-mono); font-size: 11.5px; padding: 0; }
   .idx-btn:hover { text-decoration: underline; }
-  .pair { display: inline-block; margin-right: 10px; }
-  .pair b { color: var(--text-secondary); font-weight: 600; }
+  .fields-cell { padding: 4px 7px; }
+  .fields-btn { display: block; width: 100%; min-width: 0; border: none; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; padding: 1px 0; }
+  .fields-btn:hover .pair-line { color: var(--accent-text); }
+  .pair-line { display: block; max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.55; }
+  .pair-line b { color: var(--text-secondary); font-weight: 600; }
+  .entry-detail { display: flex; flex-direction: column; gap: 12px; }
+  .entry-id-row { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-primary); }
+  .entry-field { display: flex; flex-direction: column; gap: 6px; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow: hidden; }
+  .entry-field-head { display: flex; align-items: center; gap: 8px; padding: 6px 9px; background: var(--bg-raised); font-size: 12px; }
+  .entry-field-err { color: var(--error); font-size: 11.5px; padding: 0 9px; }
+  .entry-val { margin: 0; padding: 8px 9px; background: var(--bg-code); font-size: 12px; line-height: 1.6; white-space: pre-wrap; word-break: break-word; max-height: 360px; overflow: auto; }
   .cell-input { height: 25px; border: 1px solid var(--border); background: var(--bg-input); color: var(--text-primary); border-radius: 3px; padding: 0 6px; font-size: 12px; outline: none; width: 100%; }
   .cell-input:focus { border-color: var(--border-focus); }
   .cell-input.grow { flex: 1; }

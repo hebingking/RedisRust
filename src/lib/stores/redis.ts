@@ -396,34 +396,34 @@ export async function closeConnectionBackend(id: string): Promise<void> {
 }
 
 /** Connects a saved connection (or switches to it when already open). Throws on failure. */
-export async function connectSaved(conn: SavedConnection): Promise<void> {
+export async function connectSaved(conn: SavedConnection, preloadKeys = true): Promise<void> {
   if (!isTauriEnvironment()) throw new Error(WEB_MODE_MSG);
   if (get(connectionTabs).some((t) => t.id === conn.id)) {
-    await switchConnection(conn.id);
+    await switchConnection(conn.id, preloadKeys);
     return;
   }
   setConnecting(conn.id, true);
   try {
     await openBackend(conn);
     saveConnection({ ...conn, lastUsedAt: Date.now() });
-    await activate(conn.id);
+    await activate(conn.id, preloadKeys);
   } finally {
     setConnecting(conn.id, false);
   }
 }
 
 /** Re-open an existing connection with new settings (after editing host/auth). */
-export async function reconnectSaved(conn: SavedConnection): Promise<void> {
+export async function reconnectSaved(conn: SavedConnection, preloadKeys = true): Promise<void> {
   setConnecting(conn.id, true);
   try {
     await openBackend(conn);
-    await activate(conn.id);
+    await activate(conn.id, preloadKeys);
   } finally {
     setConnecting(conn.id, false);
   }
 }
 
-async function activate(id: string) {
+async function activate(id: string, preloadKeys = true) {
   resetKeyState();
   serverInfo.set(null);
   keyspaceInfo.set(null);
@@ -437,7 +437,8 @@ async function activate(id: string) {
     await refreshConnectionTabs();
     throw e;
   }
-  await Promise.all([refreshConnectionTabs(), refreshServerInfo(), loadKeys('*', true)]);
+  // 工作区按 DB 按需浏览，进入连接表单无需预扫旧版 Key 列表。
+  await Promise.all([refreshConnectionTabs(), refreshServerInfo(), preloadKeys ? loadKeys('*', true) : undefined]);
   persistActiveIds();
 }
 
@@ -544,11 +545,11 @@ export async function disconnectRedis(id?: string) {
   }
 }
 
-export async function switchConnection(id: string) {
+export async function switchConnection(id: string, preloadKeys = true) {
   if (id === get(activeConnectionId)) return;
   try {
     isLoading.set(true);
-    await activate(id);
+    await activate(id, preloadKeys);
   } catch (e) {
     notifyError(e);
   } finally {

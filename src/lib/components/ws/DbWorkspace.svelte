@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, onDestroy, tick } from 'svelte';
   import Icons from '$lib/components/Icons.svelte';
+  import KeyWindow from './KeyWindow.svelte';
   import KeyDetailPanel from './KeyDetailPanel.svelte';
   import {
     dbTabs,
@@ -9,7 +10,6 @@
     reconnectTab,
     browseTab,
     loadMoreKeys,
-    selectKey,
     closeDetail,
     updateDbTab,
     prefs,
@@ -20,7 +20,6 @@
     type DbTabState,
   } from '$lib/stores/workspace';
   import { savedConnections } from '$lib/stores/redis';
-  import type { BrowseKey, KeyMeta, Metric } from '$lib/types';
 
   export let tab: WsTab;
   export let onOpenCreate: () => void = () => {};
@@ -35,96 +34,19 @@
   $: conn = $savedConnections.find((c) => c.id === tab.connectionId);
   $: readOnly = !!conn?.readOnly;
   $: dock = $prefs.detailDock;
-  $: tree = st ? buildTree(st.keys, st.delimiter) : emptyFolder();
-  $: currentFolder = st ? findFolder(tree, st.folderPath) : null;
-  $: if (st && st.folderPath && !findFolder(tree, st.folderPath) && st.keys.length > 0) {
-    updateDbTab(tab.id, { folderPath: '' });
-  }
-  $: crumbs = st ? buildCrumbs(st.folderPath, st.delimiter) : [];
-  $: selectedMeta = st?.selectedKeyB64 && st?.metas ? st.metas[st.selectedKeyB64] : undefined;
-  $: if (st && st.detailOpen && dock === 'right' && splitEl) {
-    // layout handled by CSS
-  }
+  let folderCount = 0;
+  let metaLoading = false;
+  let keyList: KeyWindow | undefined;
+  $: crumbs = st?.treeMode === 'tree' ? st.crumbs : [];
 
-  interface FolderView {
-    name: string;
-    path: string;
-    folders: FolderView[];
-    keys: BrowseKey[];
-    count: number;
-  }
-
-  function emptyFolder(): FolderView {
-    return { name: '', path: '', folders: [], keys: [], count: 0 };
-  }
-
-  function buildTree(keys: BrowseKey[], delimiter: string): FolderView {
-    const root = emptyFolder();
-    if (!delimiter) {
-      root.keys = [...keys];
-      root.count = keys.length;
-      return root;
-    }
-    for (const k of keys) {
-      const parts = k.displayName.split(delimiter);
-      let node = root;
-      node.count += 1;
-      if (parts.length <= 1) {
-        node.keys.push(k);
-        continue;
-      }
-      for (let i = 0; i < parts.length - 1; i += 1) {
-        const seg = parts[i];
-        const path = parts.slice(0, i + 1).join(delimiter) + delimiter;
-        let child = node.folders.find((f) => f.name === seg);
-        if (!child) {
-          child = { name: seg, path, folders: [], keys: [], count: 0 };
-          node.folders.push(child);
-        }
-        child.count += 1;
-        node = child;
-      }
-      node.keys.push(k);
-    }
-    const sortFolder = (f: FolderView) => {
-      f.folders.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN', { numeric: true }));
-      f.keys.sort((a, b) => a.displayName.localeCompare(b.displayName, 'zh-CN', { numeric: true }));
-      f.folders.forEach(sortFolder);
-    };
-    sortFolder(root);
-    return root;
-  }
-
-  function findFolder(root: FolderView, path: string): FolderView | null {
-    if (!path) return root;
-    const matches = (n: FolderView): FolderView | null => {
-      if (n.path === path) return n;
-      for (const f of n.folders) {
-        if (path === f.path || path.startsWith(f.path)) {
-          const r = matches(f);
-          if (r) return r;
-        }
-      }
-      return null;
-    };
-    return matches(root) ?? root;
-  }
-
-  function buildCrumbs(path: string, delimiter: string): { name: string; path: string }[] {
-    if (!path || !delimiter) return [];
-    const segs = path.split(delimiter).filter((s) => s.length > 0);
-    return segs.map((s, i) => ({ name: s, path: segs.slice(0, i + 1).join(delimiter) + delimiter }));
-  }
-
-  function enterFolder(path: string) {
-    updateDbTab(tab.id, { folderPath: path });
+  function enterFolder(path: string, name?: string) {
+    const next = name !== undefined ? [...crumbs, { path, name }]
+      : crumbs.slice(0, crumbs.findIndex((c) => c.path === path) + 1);
+    updateDbTab(tab.id, { folderPath: path, crumbs: next });
   }
 
   function goUp() {
-    if (!st) return;
-    const crumbs = buildCrumbs(st.folderPath, st.delimiter);
-    if (crumbs.length <= 1) enterFolder('');
-    else enterFolder(crumbs[crumbs.length - 2].path);
+    enterFolder(crumbs[crumbs.length - 2]?.path ?? '');
   }
 
   function doBrowse(reset = true) {
@@ -156,8 +78,7 @@
 
   function setDelimiter(v: string) {
     if (!st) return;
-    updateDbTab(tab.id, { delimiter: v, folderPath: '' });
-    void browseTab(tab.id, { reset: true, delimiter: v });
+    updateDbTab(tab.id, { delimiter: v, folderPath: '', crumbs: [] });
   }
 
   function setTreeMode(mode: 'tree' | 'flat') {
@@ -166,8 +87,8 @@
 
   function toggleDetail() {
     if (!st?.detailOpen) {
-      if (st?.selectedKeyB64) updateDbTab(tab.id, { detailOpen: true });
-      else if (visibleKeys.length > 0) void selectKey(tab.id, visibleKeys[0].keyB64);
+      if (st?.selectedKeyB64 != null) updateDbTab(tab.id, { detailOpen: true });
+      else keyList?.openVisible();
     } else {
       closeDetail(tab.id);
     }
@@ -175,120 +96,6 @@
 
   async function connectTab() {
     await ensureDbTab(tab.id);
-  }
-
-  // ─── 展示辅助 ────────────────────────────────────────────────────────────────
-
-  $: visibleKeys = st ? (st.treeMode === 'flat' ? st.keys : (currentFolder?.keys ?? [])) : [];
-
-  function fmtBytes(n: number): string {
-    if (!Number.isFinite(n) || n < 0) return '—';
-    const u = ['B', 'KB', 'MB', 'GB', 'TB'];
-    let v = n;
-    let i = 0;
-    while (v >= 1024 && i < u.length - 1) {
-      v /= 1024;
-      i += 1;
-    }
-    return `${v >= 100 || i === 0 ? v.toFixed(0) : v.toFixed(1)} ${u[i]}`;
-  }
-
-  function fmtTtl(ms: string): string {
-    const n = Number(ms);
-    if (!Number.isFinite(n) || n === -2) return '已过期';
-    if (n === -1) return '永久';
-    if (n < 0) return '—';
-    let s = Math.floor(n / 1000);
-    const d = Math.floor(s / 86400);
-    s %= 86400;
-    const h = Math.floor(s / 3600);
-    s %= 3600;
-    const m = Math.floor(s / 60);
-    s %= 60;
-    if (d > 0) return `${d}天 ${h}时`;
-    if (h > 0) return `${h}时 ${m}分`;
-    if (m > 0) return `${m}分 ${s}秒`;
-    return `${s}秒`;
-  }
-
-  const UNIT_LABEL: Record<string, string> = {
-    bytes: '字节',
-    fields: '字段',
-    elements: '元素',
-    members: '成员',
-    messages: '消息',
-    unknown: '元素',
-  };
-
-  function metricState(m: Metric | undefined): 'ok' | 'loading' | 'missing' | 'denied' | 'unsupported' | 'changed' | 'error' {
-    if (!m) return 'loading';
-    if (m.state === 'pending') return 'loading';
-    return m.state as 'ok' | 'missing' | 'denied' | 'unsupported' | 'changed' | 'error';
-  }
-
-  function metricBrief(state: string): string {
-    switch (state) {
-      case 'loading':
-        return '…';
-      case 'missing':
-        return '已消失';
-      case 'denied':
-        return '无权限';
-      case 'unsupported':
-        return '不支持';
-      case 'changed':
-        return '类型变化';
-      case 'error':
-        return '失败';
-      default:
-        return '—';
-    }
-  }
-
-  function memText(meta?: KeyMeta): { text: string; state: string; title: string } {
-    const s = metricState(meta?.memoryBytes);
-    if (s === 'ok' && meta?.memoryBytes.value) {
-      return { text: fmtBytes(Number(meta.memoryBytes.value)), state: s, title: `MEMORY USAGE = ${meta.memoryBytes.value} 字节` };
-    }
-    return { text: metricBrief(s), state: s, title: meta?.memoryBytes?.reason || '' };
-  }
-
-  function logicalText(meta?: KeyMeta): { text: string; state: string; title: string } {
-    const s = metricState(meta?.logical);
-    if (s === 'ok' && meta?.logical.value) {
-      const unit = UNIT_LABEL[meta.unit] || meta.unit || '';
-      return { text: `${meta.logical.value} ${unit === '字节' ? '' : unit}`.trim(), state: s, title: `类型 ${meta.keyType} · 逻辑大小` };
-    }
-    return { text: metricBrief(s), state: s, title: meta?.logical?.reason || '' };
-  }
-
-  function ttlText(meta?: KeyMeta): { text: string; state: string; title: string } {
-    const s = metricState(meta?.pttlMs);
-    if (s === 'ok' && meta?.pttlMs.value) {
-      return { text: fmtTtl(meta.pttlMs.value), state: s, title: `PTTL = ${meta.pttlMs.value} ms` };
-    }
-    return { text: metricBrief(s), state: s, title: meta?.pttlMs?.reason || '' };
-  }
-
-  function typeColor(type: string | null | undefined): string {
-    switch (type) {
-      case 'string':
-        return 'var(--type-string)';
-      case 'hash':
-        return 'var(--type-hash)';
-      case 'list':
-        return 'var(--type-list)';
-      case 'set':
-        return 'var(--type-set)';
-      case 'zset':
-        return 'var(--type-zset)';
-      case 'stream':
-        return 'var(--type-stream)';
-      case 'array':
-        return 'var(--type-array)';
-      default:
-        return 'var(--type-unknown)';
-    }
   }
 
   // ─── 键盘与面板拖拽 ───────────────────────────────────────────────────────────
@@ -365,7 +172,7 @@
     <!-- 顶部：面包屑 + 浏览工具栏 -->
     <div class="bar">
       <div class="bar-row">
-        <button class="icon-btn" title="返回上一级目录" disabled={!st.folderPath} on:click={goUp}><Icons name="arrow-left" size={14} /></button>
+        <button class="icon-btn" title="返回上一级目录" disabled={!st.folderPath || st.treeMode === 'flat'} on:click={goUp}><Icons name="arrow-left" size={14} /></button>
         <button class="icon-btn" title="刷新 (F5)" on:click={() => doBrowse(true)}><span class:spinning={st.loading || st.loadingMore}><Icons name="refresh" size={14} /></span></button>
         <nav class="crumbs" aria-label="键路径面包屑">
           <button class="crumb" on:click={() => enterFolder('')}>{conn?.name || '实例'}</button>
@@ -378,7 +185,7 @@
             <button class="crumb" class:last={c.path === st.folderPath} on:click={() => enterFolder(c.path)}>{c.name}</button>
           {/each}
           {#if st.treeMode === 'tree' && st.folderPath}
-            <span class="crumb-current">({currentFolder?.count ?? 0} keys)</span>
+            <span class="crumb-current">({folderCount} keys)</span>
           {/if}
         </nav>
         <span class="bar-spacer"></span>
@@ -425,7 +232,7 @@
           <input value={st.delimiter} maxlength="3" on:change={(e) => setDelimiter((e.currentTarget as HTMLInputElement).value)} />
         </label>
         <span class="bar-spacer"></span>
-        {#if st.metaLoading}<span class="meta-hint"><span class="spin"><Icons name="refresh" size={11} /></span> 正在读取元数据</span>{/if}
+        {#if metaLoading && st.loaded > 0}<span class="meta-hint"><span class="spin"><Icons name="refresh" size={11} /></span> 正在读取元数据</span>{/if}
         <button class="btn" class:on={st.detailOpen} title={st.detailOpen ? '收起详情面板' : '展开详情面板'} on:click={toggleDetail}>
           <Icons name="layers" size={12} /> {st.detailOpen ? '收起详情' : '展开详情'}
         </button>
@@ -437,7 +244,7 @@
       <section class="keys-pane">
         {#if st.loading}
           <div class="pane-state"><span class="spin"><Icons name="refresh" size={15} /></span> 正在扫描匹配的 Key…</div>
-        {:else if st.error}
+        {:else if st.error && !st.loaded}
           <div class="pane-state err">
             <Icons name="alert" size={16} />
             <div><b>读取失败</b><p>{st.error}</p></div>
@@ -447,95 +254,40 @@
               <button class="btn" on:click={() => doBrowse(true)}>重试</button>
             {/if}
           </div>
-        {:else if st.keys.length === 0}
+        {:else if st.loaded === 0}
           <div class="pane-state">
             <Icons name="search" size={18} />
             <div>
-              <b>没有匹配的 Key</b>
-              <p>当前条件：{st.mode === 'glob' ? st.pattern || '*' : st.mode === 'exact' ? `精确 “${st.pattern}”` : st.mode === 'prefix' ? `前缀 “${st.pattern}”` : `包含 “${st.pattern || ''}”`}{st.typeFilter !== 'all' ? ` · 类型 ${st.typeFilter}` : ''}。已扫描 {st.scanned.toLocaleString()} 个候选。</p>
+              <b>{st.exhausted ? '没有匹配的 Key' : '本批未匹配，可继续加载'}</b>
+              <p>当前条件：{st.mode === 'glob' ? st.pattern || '*' : st.mode === 'exact' ? `精确 “${st.pattern}”` : st.mode === 'prefix' ? `前缀 “${st.pattern}”` : `包含 “${st.pattern || ''}”`}{st.typeFilter !== 'all' ? ` · 类型 ${st.typeFilter}` : ''}。</p>
             </div>
           </div>
-        {:else if st.treeMode === 'tree'}
-          <!-- 目录 + Key 树；同一层允许目录与 Key 同名共存 -->
-          <div class="tree-list">
-            {#if st.folderPath}
-              <button class="row folder up" on:click={goUp}>
-                <span class="folder-ic"><Icons name="arrow-left" size={13} /></span>
-                <span class="row-name">.. 返回上一级</span>
-              </button>
-            {/if}
-            {#each currentFolder?.folders ?? [] as f (f.path)}
-              <button class="row folder" on:click={() => enterFolder(f.path)} title={`进入目录 ${f.path}*`}>
-                <span class="folder-ic"><Icons name="folder" size={14} /></span>
-                <span class="row-name">{f.name}<span class="folder-slash">{st.delimiter}</span></span>
-                <span class="folder-count">{f.count.toLocaleString()} keys</span>
-              </button>
-            {/each}
-            {#each currentFolder?.keys ?? [] as k (k.keyB64)}
-              {@const sel = st.selectedKeyB64 === k.keyB64}
-              {@const meta = st.metas[k.keyB64]}
-              {@const mt = memText(meta)}
-              <div
-                class="row key"
-                class:selected={sel}
-                role="button"
-                tabindex="0"
-                title={`${k.displayName}\n类型：${k.keyType} · Key 名 ${meta?.nameBytes ?? k.displayName.length} 字节\n内存：${meta?.memoryBytes?.value ?? '读取中'} 字节`}
-                on:click={() => selectKey(tab.id, k.keyB64)}
-                on:dblclick={() => selectKey(tab.id, k.keyB64)}
-                on:keydown={(e) => { if (e.key === 'Enter') selectKey(tab.id, k.keyB64); }}
-              >
-                <span class="key-ic" style={`color:${typeColor(k.keyType)}`}><Icons name="key" size={12} /></span>
-                <span class="row-name mono">{k.displayName}</span>
-                <span class="type-tag" style={`color:${typeColor(k.keyType)};border-color:${typeColor(k.keyType)}`}>{k.keyType}</span>
-                <span class="metric mem" title={`内存：${mt.title}`}>{mt.text}</span>
-              </div>
-            {/each}
-          </div>
-        {:else}
-          <!-- 平铺表 -->
-          <div class="table-wrap">
-            <table class="key-table">
-              <thead>
-                <tr>
-                  <th class="col-name">Key 名称</th>
-                  <th class="col-type">类型</th>
-                  <th class="col-num">键名大小</th>
-                  <th class="col-num">逻辑大小</th>
-                  <th class="col-num">内存</th>
-                  <th class="col-ttl">TTL</th>
-                </tr>
-              </thead>
-              <tbody>
-                {#each st.keys as k (k.keyB64)}
-                  {@const meta = st.metas[k.keyB64]}
-                  {@const mt = memText(meta)}
-                  {@const lt = logicalText(meta)}
-                  {@const tt = ttlText(meta)}
-                  <tr class:selected={st.selectedKeyB64 === k.keyB64} on:click={() => selectKey(tab.id, k.keyB64)}>
-                    <td class="col-name mono" title={k.displayName}>{k.displayName}</td>
-                    <td class="col-type"><span class="type-tag" style={`color:${typeColor(k.keyType)};border-color:${typeColor(k.keyType)}`}>{k.keyType}</span></td>
-                    <td class="col-num" class:state-bad={metricState(meta?.memoryBytes) === 'missing'}>{meta ? `${meta.nameBytes} B` : '…'}</td>
-                    <td class="col-num" class:state-bad={lt.state !== 'ok' && lt.state !== 'loading'} title={lt.title}>{lt.text}</td>
-                    <td class="col-num" class:state-bad={mt.state !== 'ok' && mt.state !== 'loading'} title={mt.title}>{mt.text}</td>
-                    <td class="col-ttl" class:state-bad={tt.state !== 'ok' && tt.state !== 'loading'} title={tt.title}>{tt.text}</td>
-                  </tr>
-                {/each}
-              </tbody>
-            </table>
-          </div>
+        {:else if st.scope && st.sessionId != null}
+          {#key JSON.stringify([st.sessionId, st.treeMode, st.folderPath, st.delimiter])}
+            <KeyWindow bind:this={keyList} bind:folderCount bind:metaLoading
+              tabId={tab.id} scope={st.scope} sessionId={st.sessionId}
+              tree={st.treeMode === 'tree'} folder={st.folderPath} delimiter={st.delimiter}
+              selected={st.selectedKeyB64} loaded={st.loaded} revision={st.metaRevision}
+              {enterFolder} />
+          {/key}
         {/if}
 
+        {#if st.error && st.loaded}<div class="append-error">{st.error}</div>{/if}
         <div class="pane-foot">
-          <span>
-            已加载 <b>{st.keys.length.toLocaleString()}</b> / 本次上限 2000 · 已扫描 <b>{st.scanned.toLocaleString()}</b> 个候选
-            {#if st.exhausted}<span class="done">· 游标已结束</span>{:else}<span class="more-note">· 游标未结束</span>{/if}
+          <span title="当前浏览会话已去重的 Key 数">
+            已加载 <b>{st.loaded.toLocaleString()}</b>
+            {#if st.exhausted}<span class="done">· 已完成</span>{:else}<span class="more-note">· 未扫完</span>{/if}
           </span>
           <span class="spacer"></span>
-          {#if !st.exhausted && !st.loading}
-            <button class="btn" disabled={st.loadingMore} on:click={() => loadMoreKeys(tab.id)}>
-              {st.loadingMore ? '扫描中…' : st.keys.length >= 2000 ? '已达到 2000 上限，请缩小搜索范围' : '继续扫描更多'}
-            </button>
+          {#if !st.exhausted && !st.loading && st.sessionId != null}
+            {#if st.loadAll}
+              <button class="btn" title="完成在途批次后停止" on:click={() => updateDbTab(tab.id, { loadAll: false })}>停止加载</button>
+            {:else}
+              <button class="btn" disabled={st.loadingMore} on:click={() => loadMoreKeys(tab.id)}>
+                {st.loadingMore ? '扫描中…' : '加载更多'}
+              </button>
+              <button class="btn" disabled={st.loadingMore} title="连续扫描当前查询，直到游标结束，可随时停止" on:click={() => loadMoreKeys(tab.id, true)}>加载全部</button>
+            {/if}
           {/if}
         </div>
       </section>
@@ -606,31 +358,7 @@
   .pane-state { flex: 1; display: flex; align-items: center; justify-content: center; gap: 12px; padding: 26px; color: var(--text-secondary); font-size: 12.5px; text-align: left; }
   .pane-state.err { color: var(--error); }
   .pane-state.err p { color: var(--text-secondary); margin-top: 3px; max-width: 480px; word-break: break-word; }
-  .tree-list { flex: 1; overflow: auto; padding: 4px 6px; min-height: 0; }
-  .row { display: flex; align-items: center; gap: 7px; width: 100%; height: 28px; padding: 0 8px; border: none; background: transparent; border-radius: var(--radius-sm); cursor: pointer; color: var(--text-primary); text-align: left; font-size: 12.5px; }
-  .row:hover { background: var(--bg-hover); }
-  .row.selected { background: var(--bg-selected); box-shadow: inset 2px 0 0 var(--accent); }
-  .folder .folder-ic { display: inline-flex; color: var(--tag-yellow); }
-  .folder .row-name { flex: 1; color: var(--text-primary); font-family: var(--font-mono); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .folder-slash { color: var(--text-faint); }
-  .folder-count { font-size: 10.5px; color: var(--text-muted); flex-shrink: 0; }
-  .key .key-ic { display: inline-flex; flex-shrink: 0; }
-  .row-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .mono { font-family: var(--font-mono); }
-  .type-tag { font-size: 10px; line-height: 15px; padding: 0 5px; border: 1px solid; border-radius: 3px; flex-shrink: 0; font-family: var(--font-mono); }
-  .metric.mem { font-size: 11px; color: var(--text-muted); flex-shrink: 0; min-width: 54px; text-align: right; }
-  .table-wrap { flex: 1; overflow: auto; min-height: 0; }
-  .key-table { width: 100%; border-collapse: collapse; font-size: 12px; table-layout: fixed; }
-  .key-table thead th { position: sticky; top: 0; background: var(--bg-raised); color: var(--text-muted); font-weight: 600; text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); font-size: 11.5px; z-index: 1; }
-  .key-table tbody td { padding: 5px 8px; border-bottom: 1px solid var(--border); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .key-table tbody tr { cursor: pointer; }
-  .key-table tbody tr:hover { background: var(--bg-hover); }
-  .key-table tbody tr.selected { background: var(--bg-selected); }
-  .col-name { width: auto; }
-  .col-type { width: 76px; }
-  .col-num { width: 96px; text-align: right; }
-  .col-ttl { width: 100px; }
-  .state-bad { color: var(--warning); }
+  .append-error { color: var(--error); font-size: 12px; padding: 4px 10px; }
   .pane-foot { display: flex; align-items: center; gap: 8px; padding: 5px 10px; border-top: 1px solid var(--border); font-size: 11.5px; color: var(--text-muted); background: var(--bg-raised); flex-shrink: 0; }
   .pane-foot b { color: var(--text-secondary); font-weight: 600; }
   .pane-foot .done { color: var(--success); }

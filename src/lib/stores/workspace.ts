@@ -4,19 +4,19 @@ import { notifyError, notifySuccess, errorText } from './toast';
 import { buildMatcher } from '$lib/search/valueMatcher';
 import type { ContentRow } from '$lib/search/rowMatcher';
 import type {
-  BrowseKey,
-  BrowseResult,
   ContentBatch,
   ContentRequest,
   DatabasesInfo,
   InstanceOverview,
-  KeyMeta,
   SavedConnection,
   SavedWorkspaceTab,
   Scope,
   ScopedKeyDetail,
   SlowLogEntry,
 } from '$lib/types';
+
+import { detachAnalysis, scheduleAnalysis } from './analysis';
+import type { Summary } from './memoryPolicy';
 
 export type ConnEnvTag = 'dev' | 'test' | 'prod' | 'none';
 
@@ -27,7 +27,7 @@ export interface ConnRuntime {
   error: string | null;
   dbs: DatabasesInfo | null;
   overview: InstanceOverview | null;
-  lastAnalysis: Record<number, { bytes: number; at: number; state: string }>;
+  lastAnalysis: Record<number, Summary>;
 }
 
 export const connRuntime = writable<Record<string, ConnRuntime>>({});
@@ -42,7 +42,18 @@ export function patchRuntime(id: string, patch: Partial<ConnRuntime>) {
   }));
 }
 
-export async function ensureConnected(conn: SavedConnection): Promise<string> {
+const openingConnections = new Map<string, Promise<string>>();
+export function ensureConnected(conn: SavedConnection): Promise<string> {
+  const pending = openingConnections.get(conn.id);
+  if (pending) return pending;
+  const task = connectOnce(conn).finally(() => {
+    if (openingConnections.get(conn.id) === task) openingConnections.delete(conn.id);
+  });
+  openingConnections.set(conn.id, task);
+  return task;
+}
+
+async function connectOnce(conn: SavedConnection): Promise<string> {
   const rt = get(connRuntime)[conn.id];
   if (rt?.epoch && get(connectionTabs).some((t) => t.id === conn.id)) return rt.epoch;
   patchRuntime(conn.id, { opening: true, error: null });
@@ -68,21 +79,34 @@ export async function refreshConnectionInfo(connectionId: string, epochOverride?
     const overview = await tauriInvoke<InstanceOverview>('get_instance_overview', {
       scope: { connectionId, connectionEpoch: epoch, db: 0 },
     });
+    if (get(connRuntime)[connectionId]?.epoch !== epoch) return;
     patchRuntime(connectionId, { dbs, overview, error: null });
+    void scheduleAnalysis(connectionId);
   } catch (e) {
+    if (get(connRuntime)[connectionId]?.epoch !== epoch) return;
     patchRuntime(connectionId, { error: errorText(e) });
+    if (!get(connRuntime)[connectionId]?.dbs) void scheduleAnalysis(connectionId);
   }
 }
 
 export async function disconnectScoped(connectionId: string) {
+  const pending = openingConnections.get(connectionId);
+  if (pending) await pending.catch(() => {});
   // 停掉该连接上所有内容搜索，再关闭后端连接
   for (const tab of get(tabs)) {
     if (tab.kind === 'db' && tab.connectionId === connectionId) {
       await stopContentSearch(tab.id, true);
+      const state = get(dbTabs)[tab.id];
+      if (state) {
+        releaseSession(state.scope, state.sessionId);
+        pendingTabs.delete(tab.id);
+        updateDbTab(tab.id, { ...emptyDbTab(tab), browseToken: ++sequence, detailToken: ++sequence });
+      }
     }
   }
+  detachAnalysis(connectionId);
   await closeConnectionBackend(connectionId);
-  patchRuntime(connectionId, { epoch: null, dbs: null, overview: null });
+  patchRuntime(connectionId, { epoch: null, dbs: null, overview: null, lastAnalysis: {} });
 }
 
 // ─── 工作区标签页 ─────────────────────────────────────────────────────────────
@@ -178,7 +202,12 @@ export function closeTab(id: string) {
   const list = get(tabs);
   const t = list.find((x) => x.id === id);
   if (!t) return;
-  if (t.kind === 'db') void stopContentSearch(id, true);
+  if (t.kind === 'db') {
+    const st = get(dbTabs)[id];
+    if (st) releaseSession(st.scope, st.sessionId);
+    pendingTabs.delete(id);
+    void stopContentSearch(id, true);
+  }
   const idx = list.findIndex((x) => x.id === id);
   const next = list.filter((x) => x.id !== id);
   if (next.length === 0) next.push({ id: 'home', kind: 'home', title: '首页', pinned: true });
@@ -211,12 +240,9 @@ export async function ensureLegacyActive(connectionId: string, db: number) {
   try {
     const tab = get(tabs).find((t) => t.kind === 'queues' && t.connectionId === connectionId);
     if (!tab) return;
-    const epoch = await ensureConnected(get(savedConnections).find((c) => c.id === connectionId)!);
-    await tauriInvoke('set_active_connection', { id: connectionId });
-    await tauriInvoke('select_db', { id: connectionId, db });
-    // select_db 会递增连接代次：刷新运行时状态
-    const newEpoch = await tauriInvoke<string>('connection_epoch', { connectionId });
-    if (newEpoch !== epoch) patchRuntime(connectionId, { epoch: newEpoch });
+    await ensureConnected(get(savedConnections).find((c) => c.id === connectionId)!);
+    // 旧队列面板只需切换活动连接，不让浏览和分析会话的代次失效。
+    await tauriInvoke('set_legacy_context', { id: connectionId, db });
   } catch (e) {
     notifyError(e);
   }
@@ -264,10 +290,11 @@ export interface DbTabState {
   treeMode: 'tree' | 'flat';
   folderPath: string;
 
-  keys: BrowseKey[];
-  metas: Record<string, KeyMeta>;
-  metaLoading: boolean;
-  cursor: string;
+  crumbs: { path: string; name: string }[];
+  sessionId: number | null;
+  loaded: number;
+  metaRevision: number;
+  loadAll: boolean;
   exhausted: boolean;
   loading: boolean;
   loadingMore: boolean;
@@ -303,10 +330,11 @@ function emptyDbTab(tab: WsTab): DbTabState {
     delimiter: prefs.delimiter,
     treeMode: 'tree',
     folderPath: '',
-    keys: [],
-    metas: {},
-    metaLoading: false,
-    cursor: '0',
+    crumbs: [],
+    sessionId: null,
+    loaded: 0,
+    metaRevision: 0,
+    loadAll: false,
     exhausted: false,
     loading: false,
     loadingMore: false,
@@ -378,25 +406,42 @@ function patchSearch(tabId: string, generation: number, patch: Partial<ContentSe
 }
 
 /** 建立 DB 标签页状态并连接（幂等）。 */
-export async function ensureDbTab(tabId: string) {
+const pendingTabs = new Map<string, Promise<void>>();
+export function prepareDbTab(tabId: string) {
+  if (get(dbTabs)[tabId]) return;
+  const tab = get(tabs).find(t => t.id === tabId && t.kind === 'db');
+  if (tab) dbTabs.update(m => ({ ...m, [tabId]: emptyDbTab(tab) }));
+}
+
+export function ensureDbTab(tabId: string): Promise<void> {
+  const pending = pendingTabs.get(tabId);
+  if (pending) return pending;
+  const task = initializeTab(tabId).finally(() => {
+    if (pendingTabs.get(tabId) === task) pendingTabs.delete(tabId);
+  });
+  pendingTabs.set(tabId, task);
+  return task;
+}
+
+async function initializeTab(tabId: string) {
   const tab = get(tabs).find((t) => t.id === tabId);
   if (!tab || tab.kind !== 'db') return;
-  let st = get(dbTabs)[tabId];
-  if (!st) {
-    st = emptyDbTab(tab);
-    dbTabs.update((m) => ({ ...m, [tabId]: st! }));
-  }
-  if (st.scope) return;
-  updateDbTab(tabId, { connecting: true, connectError: null });
+  prepareDbTab(tabId);
+  const st = get(dbTabs)[tabId];
+  if (st.scope && st.scope.connectionEpoch === get(connRuntime)[st.connectionId]?.epoch) return;
+  if (st.scope) releaseSession(st.scope, st.sessionId);
+  const attempt = ++sequence;
+  updateDbTab(tabId, { connecting: true, connectError: null, scope: null, sessionId: null, browseToken: attempt });
   try {
     const conn = get(savedConnections).find((c) => c.id === st.connectionId);
     if (!conn) throw new Error('连接配置不存在，请重新创建连接');
     const epoch = await ensureConnected(conn);
+    if (get(dbTabs)[tabId]?.browseToken !== attempt) return;
     const scope: Scope = { connectionId: st.connectionId, connectionEpoch: epoch, db: st.db };
     updateDbTab(tabId, { scope, connecting: false, connectError: null });
     await browseTab(tabId, { reset: true });
   } catch (e) {
-    updateDbTab(tabId, { connecting: false, connectError: errorText(e) });
+    if (get(dbTabs)[tabId]?.browseToken === attempt) updateDbTab(tabId, { connecting: false, connectError: errorText(e) });
   }
 }
 
@@ -407,15 +452,10 @@ export async function reconnectTab(tabId: string) {
   if (!st || !tab) return;
   const conn = get(savedConnections).find((c) => c.id === st.connectionId);
   if (!conn) return;
-  updateDbTab(tabId, { connecting: true, connectError: null, scope: null });
   try {
-    if (get(connectionTabs).some((t) => t.id === conn.id)) {
-      await disconnectScoped(conn.id);
-    }
-    await ensureConnected(conn);
-    const epoch = await tauriInvoke<string>('connection_epoch', { connectionId: conn.id });
-    updateDbTab(tabId, { scope: { connectionId: conn.id, connectionEpoch: epoch, db: st.db }, connecting: false });
-    await browseTab(tabId, { reset: true });
+    if (get(connectionTabs).some((t) => t.id === conn.id)) await disconnectScoped(conn.id);
+    else updateDbTab(tabId, { scope: null });
+    await ensureDbTab(tabId);
   } catch (e) {
     updateDbTab(tabId, { connecting: false, connectError: errorText(e) });
   }
@@ -434,116 +474,77 @@ function buildGlobalPattern(query: string, mode: BrowseMode): { pattern: string;
   return { pattern: `*${escapeGlob(q)}*`, exact: false };
 }
 
-/** 浏览 / 搜索 Key：循环取页直至当前页满或游标结束。 */
-export async function browseTab(tabId: string, opts: { reset?: boolean; pattern?: string; mode?: BrowseMode; type?: string; delimiter?: string } = {}) {
+let sequence = 0;
+
+function releaseSession(scope: Scope | null, sessionId: number | null) {
+  if (scope && sessionId != null) {
+    void tauriInvoke('release_browse', { scope, sessionId }).catch(() => {});
+  }
+}
+
+interface BrowseProgress {
+  loaded: number;
+  scanned: number;
+  exhausted: boolean;
+}
+
+/** 只有主动加载全部才会连续取页。继续扫描始终沿用创建会话时提交的查询。 */
+export async function browseTab(tabId: string, opts: { reset?: boolean; all?: boolean; pattern?: string; mode?: BrowseMode; type?: string; delimiter?: string } = {}) {
   const cur = get(dbTabs)[tabId];
-  if (!cur || !cur.scope) return;
+  if (!cur?.scope) return;
+  const scope = cur.scope;
   const reset = opts.reset ?? true;
+  if (!reset && (cur.loading || cur.loadingMore || cur.exhausted || cur.sessionId == null)) return;
+  const token = ++sequence;
+  const current = () => get(dbTabs)[tabId]?.browseToken === token;
+  let sessionId = cur.sessionId;
   const pattern = opts.pattern ?? cur.pattern;
   const mode = opts.mode ?? cur.mode;
   const typeFilter = opts.type ?? cur.typeFilter;
-  const delimiter = opts.delimiter ?? cur.delimiter;
-  const token = cur.browseToken + 1;
-  const prevKeys = reset ? [] : cur.keys;
+  if (reset) {
+    releaseSession(scope, sessionId);
+    void stopContentSearch(tabId, true);
+  }
   updateDbTab(tabId, {
-    pattern,
-    mode,
-    typeFilter,
-    delimiter,
-    browseToken: token,
-    keys: prevKeys,
-    metas: reset ? {} : cur.metas,
-    cursor: reset ? '0' : cur.cursor,
-    exhausted: reset ? false : cur.exhausted,
-    loading: reset,
-    loadingMore: !reset,
-    error: null,
-    scanned: reset ? 0 : cur.scanned,
-    folderPath: reset ? '' : cur.folderPath,
-    ...(reset ? { selectedKeyB64: null, detail: null, detailError: null, detailOpen: false, search: null } : {}),
+    browseToken: token, loading: reset, loadingMore: !reset, loadAll: !!opts.all, error: null,
+    ...(reset ? {
+      pattern, mode, typeFilter, delimiter: opts.delimiter ?? cur.delimiter,
+      loaded: 0, sessionId: null, exhausted: false, scanned: 0, folderPath: '', crumbs: [],
+      selectedKeyB64: null, detail: null, detailError: null, detailOpen: false, detailToken: ++sequence,
+      detailLoading: false, search: null,
+    } : {}),
   });
-  if (reset) stopSearchLocal(tabId);
-  const { pattern: globPattern, exact } = buildGlobalPattern(pattern, mode);
-  let cursor = reset ? '0' : get(dbTabs)[tabId].cursor;
-  let collected = [...prevKeys];
-  const seen = new Set(collected.map((k) => k.keyB64));
-  let scanned = reset ? 0 : get(dbTabs)[tabId].scanned;
-  let exhausted = false;
   try {
-    for (let round = 0; round < 12; round += 1) {
-      const res = await tauriInvoke<BrowseResult>('browse_keys', {
-        scope: cur.scope,
-        pattern: globPattern,
-        exact,
-        cursor,
-        count: 200,
-        keyType: typeFilter === 'all' ? null : typeFilter,
+    if (reset) {
+      sessionId = await tauriInvoke<number>('start_browse', {
+        scope, ...buildGlobalPattern(pattern, mode), keyType: typeFilter === 'all' ? null : typeFilter,
       });
-      if (get(dbTabs)[tabId]?.browseToken !== token) return;
-      cursor = res.cursor;
-      exhausted = res.exhausted;
-      scanned += res.scanned;
-      let added = 0;
-      for (const k of res.keys) {
-        if (seen.has(k.keyB64)) continue;
-        seen.add(k.keyB64);
-        collected.push(k);
-        added += 1;
-      }
-      if (exhausted || added >= 200 || collected.length >= 2000) break;
+      if (!current()) return releaseSession(scope, sessionId);
+      updateDbTab(tabId, { sessionId });
     }
-    updateDbTab(tabId, {
-      keys: collected,
-      cursor,
-      exhausted,
-      loading: false,
-      loadingMore: false,
-      scanned,
-      error: null,
-    });
-    const missingMetas = collected.filter((k) => !get(dbTabs)[tabId]?.metas[k.keyB64]).map((k) => k.keyB64);
-    if (missingMetas.length) void fetchMetas(tabId, missingMetas);
+    do {
+      const progress = await tauriInvoke<BrowseProgress>('append_browse', {
+        scope, sessionId, count: reset ? 300 : opts.all ? 4000 : 1000,
+      });
+      if (!current()) return;
+      updateDbTab(tabId, progress);
+      if (progress.exhausted) break;
+    } while (get(dbTabs)[tabId]?.loadAll);
   } catch (e) {
-    if (get(dbTabs)[tabId]?.browseToken !== token) return;
-    const msg = errorText(e);
-    updateDbTab(tabId, { loading: false, loadingMore: false, error: msg });
-    if (msg.includes('代次') || msg.includes('连接已关闭')) {
-      updateDbTab(tabId, { scope: null });
+    if (!current()) return;
+    const error = errorText(e);
+    updateDbTab(tabId, { error });
+    if (error.includes('代次') || error.includes('连接已关闭')) {
+      releaseSession(scope, sessionId);
+      updateDbTab(tabId, { scope: null, sessionId: null, connectError: error });
     }
-  }
-}
-
-/** 追加下一页（用户点击“加载更多/继续扫描”）。 */
-export async function loadMoreKeys(tabId: string) {
-  const cur = get(dbTabs)[tabId];
-  if (!cur || !cur.scope || cur.loading || cur.loadingMore || cur.exhausted) return;
-  await browseTab(tabId, { reset: false });
-}
-
-/** 批量拉取元数据；先取可见的前 60 条，再取其余。 */
-export async function fetchMetas(tabId: string, keysB64: string[]) {
-  const st = get(dbTabs)[tabId];
-  if (!st?.scope || keysB64.length === 0) return;
-  const token = st.browseToken;
-  updateDbTab(tabId, { metaLoading: true });
-  const chunks: string[][] = [];
-  for (let i = 0; i < keysB64.length; i += 100) chunks.push(keysB64.slice(i, i + 100));
-  try {
-    for (const chunk of chunks) {
-      const list = await tauriInvoke<KeyMeta[]>('get_key_meta_batch', { scope: st.scope, keysB64: chunk, samples: 5 });
-      const cur = get(dbTabs)[tabId];
-      if (!cur || cur.browseToken !== token) return;
-      const metas = { ...cur.metas };
-      for (const m of list) metas[m.keyB64] = m;
-      updateDbTab(tabId, { metas });
-    }
-  } catch (e) {
-    // 元数据失败不清空键列表，错误在行内以状态展示
-    console.warn('metas failed', e);
   } finally {
-    const cur = get(dbTabs)[tabId];
-    if (cur && cur.browseToken === token) updateDbTab(tabId, { metaLoading: false });
+    if (current()) updateDbTab(tabId, { loading: false, loadingMore: false, loadAll: false });
   }
+}
+
+export function loadMoreKeys(tabId: string, all = false) {
+  return browseTab(tabId, { reset: false, all });
 }
 
 // ─── 详情 ────────────────────────────────────────────────────────────────────
@@ -551,7 +552,7 @@ export async function fetchMetas(tabId: string, keysB64: string[]) {
 export async function selectKey(tabId: string, keyB64: string) {
   const st = get(dbTabs)[tabId];
   if (!st?.scope) return;
-  const token = st.detailToken + 1;
+  const token = ++sequence;
   stopSearchLocal(tabId);
   updateDbTab(tabId, {
     selectedKeyB64: keyB64,
@@ -579,14 +580,14 @@ export async function selectKey(tabId: string, keyB64: string) {
 
 export async function reloadDetail(tabId: string) {
   const st = get(dbTabs)[tabId];
-  if (!st?.selectedKeyB64) return;
+  if (st?.selectedKeyB64 == null) return;
   await selectKey(tabId, st.selectedKeyB64);
 }
 
 export function closeDetail(tabId: string) {
   const st = get(dbTabs)[tabId];
   if (st) stopSearchLocal(tabId);
-  updateDbTab(tabId, { detailOpen: false, selectedKeyB64: null, detail: null, detailError: null, search: null });
+  updateDbTab(tabId, { detailToken: ++sequence, detailOpen: false, selectedKeyB64: null, detail: null, detailError: null, search: null });
 }
 
 // ─── 写操作（全部携带作用域） ─────────────────────────────────────────────────
@@ -603,6 +604,7 @@ async function afterWrite(tabId: string, refreshList = false, deleted = false) {
     await browseTab(tabId, { reset: true });
     return;
   }
+  updateDbTab(tabId, { metaRevision: ++sequence });
   await reloadDetail(tabId);
   if (refreshList) void browseTab(tabId, { reset: true });
 }

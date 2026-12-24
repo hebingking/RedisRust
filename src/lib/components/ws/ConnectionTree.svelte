@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { ratioOf, defaultPolicy } from '$lib/stores/memoryPolicy';
+  import { analysisJobs, configureAnalysis } from '$lib/stores/analysis';
   import { onMount } from 'svelte';
   import { get } from 'svelte/store';
   import Icons from '$lib/components/Icons.svelte';
@@ -144,10 +146,11 @@
 
   function memoryInfo(rt: ConnRuntime | undefined, db: number) {
     const la = rt?.lastAnalysis || {};
-    const total = Object.values(la).reduce((s, v) => s + (v.bytes || 0), 0);
     const mine = la[db];
-    if (!mine || total <= 0) return null;
-    return { ratio: Math.max(0.01, mine.bytes / total), bytes: mine.bytes, at: mine.at, state: mine.state };
+    if (!mine) return null;
+    const ids = rt?.dbs?.cluster ? [0] : rt?.dbs?.discovered.map(d => d.db) ?? [];
+    const label = mine.state === 'estimate' ? '估算 · 样本 ' + mine.samples.toLocaleString() : '上次全扫';
+    return { ...mine, ratio: ratioOf(la, ids, db), label };
   }
 
   function fmtBytes(n: number): string {
@@ -181,7 +184,11 @@
   function updateConn(id: string, patch: Partial<SavedConnection>) {
     const conn = get(savedConnections).find((c) => c.id === id);
     if (!conn) return;
-    saveConnection({ ...conn, ...patch });
+    const updated = { ...conn, ...patch };
+    saveConnection(updated);
+    if (patch.envTag && patch.envTag !== conn.envTag && get(analysisJobs)[id]) {
+      void configureAnalysis(id, defaultPolicy(updated));
+    }
   }
 
   async function duplicate(id: string) {
@@ -250,11 +257,12 @@
             {@const rt = $connRuntime[conn.id]}
             {@const open = !!rt?.epoch && $connectionTabs.some((t) => t.id === conn.id)}
             {@const isExpanded = expanded[conn.id]}
-            <div class="conn" class:selected={$tabs.find((t) => t.id === $activeTabId)?.connectionId === conn.id} on:contextmenu={(e) => openMenu(conn, e)}>
-              <div class="conn-row" on:click={() => selectConn(conn)}>
+            <div class="conn" role="group" aria-label={conn.name} class:selected={$tabs.find((t) => t.id === $activeTabId)?.connectionId === conn.id} on:contextmenu={(e) => openMenu(conn, e)}>
+              <div class="conn-row">
                 <button class="chev" title="展开/折叠" on:click={(e) => toggleConn(conn, e)}>
                   <Icons name={isExpanded ? 'chevron-down' : 'chevron-right'} size={12} />
                 </button>
+                <button class="conn-select" on:click={() => selectConn(conn)} aria-expanded={!!isExpanded}>
                 <span class="dot" class:on={open} style={conn.color && conn.color !== 'none' ? `background: var(--tag-${conn.color})` : ''}></span>
                 <span class="conn-name" title={`${conn.name}\n${conn.url}`}>{conn.name}</span>
                 {#if conn.envTag && conn.envTag !== 'none'}
@@ -266,7 +274,7 @@
                 {#if $connectionTabs.find((t) => t.id === conn.id)?.mode === 'cluster'}
                   <span class="mode" title="Cluster">C</span>
                 {/if}
-                <span class="spacer"></span>
+                </button>
                 {#if rt?.opening}
                   <span class="spin"><Icons name="refresh" size={12} /></span>
                 {:else if open}
@@ -292,17 +300,17 @@
                     {#each dbList(rt) as db (db)}
                       {@const mem = memoryInfo(rt, db)}
                       {@const active = $tabs.find((t) => t.id === $activeTabId)?.kind === 'db' && $tabs.find((t) => t.id === $activeTabId)?.connectionId === conn.id && $tabs.find((t) => t.id === $activeTabId)?.db === db}
-                      <button class="db-row" class:active on:click={() => openDb(conn, db)} title={mem ? `最近分析：${fmtTime(mem.at)} · ${fmtBytes(mem.bytes)}` : '尚未进行内存分析'}>
+                      <button class="db-row" class:active on:click={() => openDb(conn, db)} title={mem ? `${mem.label} · ${fmtTime(mem.at)} · ${fmtBytes(mem.bytes)}` : '尚未进行内存分析'}>
                         <span class="db-num">DB{db}</span>
                         {#if aliasOf(conn, db)}<span class="db-alias">{aliasOf(conn, db)}</span>{/if}
                         <span class="db-keys">{dbCount(rt, db).toLocaleString()} keys</span>
                         {#if mem}
-                          <span class="db-mem" title={`最近分析 ${fmtTime(mem.at)}`}>
-                            <span class="bar"><i style={`width:${Math.round(mem.ratio * 100)}%`}></i></span>
-                            <span class="mem-txt">{fmtBytes(mem.bytes)}</span>
+                          <span class="db-mem" title={`${mem.label} · ${fmtTime(mem.at)}`}>
+                            {#if mem.ratio != null}<span class="bar"><i style={`width:${mem.ratio * 100}%`}></i></span>{/if}
+                            <span class="mem-txt">{mem.state === 'estimate' ? '≈' : ''}{fmtBytes(mem.bytes)}</span>
                           </span>
                         {:else}
-                          <span class="db-mem none">未测内存</span>
+                          <span class="db-mem none">{$analysisJobs[conn.id]?.progress[db] ? '分析中' : '未测内存'}</span>
                         {/if}
                       </button>
                     {/each}
@@ -379,6 +387,7 @@
   .conn { border-radius: var(--radius-sm); }
   .conn.selected > .conn-row { background: var(--bg-selected); }
   .conn-row { display: flex; align-items: center; gap: 4px; height: 28px; padding: 0 4px 0 0; border-radius: var(--radius-sm); cursor: pointer; }
+  .conn-select { display: flex; align-items: center; gap: 4px; height: 100%; flex: 1; min-width: 0; background: transparent; border: none; padding: 0; cursor: pointer; }
   .conn-row:hover { background: var(--bg-hover); }
   .chev { width: 20px; height: 22px; display: inline-flex; align-items: center; justify-content: center; border: none; background: transparent; color: var(--text-muted); cursor: pointer; flex-shrink: 0; }
   .chev:hover { color: var(--text-primary); }

@@ -72,6 +72,7 @@ async fn scan_bytes_step(
     count: u64,
     filter_type: &str,
     typed_scan: &mut bool,
+    with_types: bool,
 ) -> Result<(u64, Vec<(Vec<u8>, String)>), String> {
     let base = || {
         let mut c = redis::cmd("SCAN");
@@ -104,6 +105,9 @@ async fn scan_bytes_step(
         return Ok((next, Vec::new()));
     }
     if filter_type.is_empty() {
+        if !with_types {
+            return Ok((next, batch.into_iter().map(|k| (k, String::new())).collect()));
+        }
         // 仍需要类型：一次 Pipeline 取全量 TYPE
         let mut out = Vec::with_capacity(batch.len());
         for chunk in batch.chunks(128) {
@@ -140,6 +144,7 @@ async fn scan_node_bytes(
     cursor: u64,
     pattern: &str,
     target: usize,
+    with_types: bool,
     filter_type: &str,
 ) -> Result<(u64, Vec<(Vec<u8>, String)>, u64), String> {
     let deadline = Instant::now() + BROWSE_BUDGET;
@@ -150,13 +155,12 @@ async fn scan_node_bytes(
     let mut typed_scan = !filter_type.is_empty();
     loop {
         let remaining = target.saturating_sub(out.len()).max(50) as u64;
-        let count = remaining.clamp(100, 500);
-        let (next, entries) = scan_bytes_step(con, cur, pattern, count, filter_type, &mut typed_scan).await?;
+        let count = remaining.clamp(100, if with_types { 500 } else { 4000 });
+        let (next, entries) = scan_bytes_step(con, cur, pattern, count, filter_type, &mut typed_scan, with_types).await?;
         scanned += entries.len() as u64;
         cur = next;
         for (k, t) in entries {
-            let id = k.clone();
-            if seen.insert(id) {
+            if !with_types || seen.insert(k.clone()) {
                 out.push((k, t));
             }
         }
@@ -190,8 +194,26 @@ pub async fn browse_keys(
     key_type: Option<String>,
 ) -> Result<BrowseResult, String> {
     let ctx = scope.resolve(&state).await?;
+    let raw = browse_raw(&ctx, pattern, exact, cursor, count, key_type, true).await?;
+    Ok(BrowseResult {
+        cursor: raw.cursor, keys: to_browse_keys(raw.keys),
+        scanned: raw.scanned, exhausted: raw.exhausted,
+    })
+}
+
+pub(super) struct RawPage {
+    pub cursor: String,
+    pub keys: Vec<(Vec<u8>, String)>,
+    pub scanned: u64,
+    pub exhausted: bool,
+}
+
+pub(super) async fn browse_raw(
+    ctx: &ScopeCtx, pattern: Option<String>, exact: Option<bool>, cursor: Option<String>,
+    count: Option<u64>, key_type: Option<String>, with_types: bool,
+) -> Result<RawPage, String> {
     let pattern = pattern.unwrap_or_else(|| "*".to_string());
-    let pattern = if pattern.trim().is_empty() { "*".to_string() } else { pattern };
+    let pattern = if !exact.unwrap_or(false) && pattern.trim().is_empty() { "*".to_string() } else { pattern };
     let target = count.unwrap_or(DEFAULT_BROWSE_COUNT).clamp(1, MAX_BROWSE_COUNT) as usize;
     let filter_raw = key_type.unwrap_or_default().trim().to_lowercase();
     let filter = if filter_raw.is_empty() || filter_raw == "all" { String::new() } else { filter_raw };
@@ -207,23 +229,19 @@ pub async fn browse_keys(
             .map_err(|e| friendly_redis_error(&e))?;
         let mut keys = Vec::new();
         if t != "none" && (filter.is_empty() || t == filter) {
-            keys.push(BrowseKey {
-                key_b64: b64_encode(raw),
-                display_name: display_bytes(raw),
-                key_type: t,
-            });
+            keys.push((raw.to_vec(), t));
         }
-        return Ok(BrowseResult { cursor: "0".into(), keys, scanned: 1, exhausted: true });
+        return Ok(RawPage { cursor: "0".into(), keys, scanned: 1, exhausted: true });
     }
 
     let is_cluster = ctx.entry.mode == "cluster";
     if !is_cluster {
         let mut con = ctx.masters[0].1.clone();
         let cur: u64 = cursor_str.parse().unwrap_or(0);
-        let (next, entries, scanned) = scan_node_bytes(&mut con, cur, &pattern, target, &filter).await?;
-        return Ok(BrowseResult {
+        let (next, entries, scanned) = scan_node_bytes(&mut con, cur, &pattern, target, with_types, &filter).await?;
+        return Ok(RawPage {
             cursor: next.to_string(),
-            keys: to_browse_keys(entries),
+            keys: entries,
             scanned,
             exhausted: next == 0,
         });
@@ -252,7 +270,7 @@ pub async fn browse_keys(
             continue;
         }
         let mut c = con.clone();
-        match scan_node_bytes(&mut c, node_cursors[idx], &pattern, per_node, &filter).await {
+        match scan_node_bytes(&mut c, node_cursors[idx], &pattern, per_node, with_types, &filter).await {
             Ok((next, entries, s)) => {
                 node_cursors[idx] = next;
                 scanned += s;
@@ -261,18 +279,20 @@ pub async fn browse_keys(
             Err(e) => errors.push(e),
         }
     }
-    if all.is_empty() && !errors.is_empty() {
+    if (!with_types || all.is_empty()) && !errors.is_empty() {
         return Err(errors.remove(0));
     }
-    let mut seen = HashSet::new();
-    all.retain(|(k, _)| seen.insert(k.clone()));
+    if with_types {
+        let mut seen = HashSet::new();
+        all.retain(|(k, _)| seen.insert(k.clone()));
+    }
     let exhausted = node_cursors.iter().all(|&c| c == 0);
     let cursor = if exhausted {
         "0".to_string()
     } else {
         node_cursors.iter().enumerate().map(|(i, c)| format!("{}:{}", i, c)).collect::<Vec<_>>().join(";")
     };
-    Ok(BrowseResult { cursor, keys: to_browse_keys(all), scanned, exhausted })
+    Ok(RawPage { cursor, keys: all, scanned, exhausted })
 }
 
 // ─── 元数据批查 ──────────────────────────────────────────────────────────────
