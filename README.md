@@ -43,7 +43,7 @@ RedisRust 基于 Ngô Minh Đức 的 [Redis Manager](https://github.com/minhduc
 
 ### 如何在大 Key 中找一条记录？
 
-先用 `Ctrl+Shift+F` 查找 Key 名称。可选择包含、前缀、精确或 Glob，例如 `order:*:events`。打开 Key 后，使用详情里的内容搜索。
+先用 `Ctrl+Shift+F` 查找 Key 名称。打开 DB 会先加载约 300 个 Key，底部可「加载更多」或「加载全部」。名称搜索默认按完整键名精确查找，空白输入不会提交搜索。也可选择包含、前缀或 Glob，例如 `order:*:events`。清空搜索条件即可返回普通浏览。打开 Key 后，使用详情里的内容搜索。
 
 | 搜索模式 | 示例 | 用途 |
 | --- | --- | --- |

@@ -14,7 +14,6 @@
     updateDbTab,
     prefs,
     savePrefs,
-    escapeGlob,
     type WsTab,
     type BrowseMode,
     type DbTabState,
@@ -49,14 +48,17 @@
     enterFolder(crumbs[crumbs.length - 2]?.path ?? '');
   }
 
-  function doBrowse(reset = true) {
-    if (!st) return;
-    void browseTab(tab.id, { reset });
+  function setPattern(pattern: string) {
+    if (pattern.trim()) updateDbTab(tab.id, { pattern });
+    else void browseTab(tab.id, { pattern });
+  }
+
+  function refreshKeys() {
+    void browseTab(tab.id);
   }
 
   function submitSearch() {
-    if (!st) return;
-    void browseTab(tab.id, { reset: true, pattern: st.pattern, mode: st.mode, type: st.typeFilter, delimiter: st.delimiter });
+    if (st?.pattern.trim()) refreshKeys();
   }
 
   function onSearchKey(e: KeyboardEvent) {
@@ -106,9 +108,6 @@
       searchEl?.select();
     });
   }
-  function onRefreshEvent() {
-    doBrowse(true);
-  }
 
   function startDrag(e: MouseEvent) {
     e.preventDefault();
@@ -133,11 +132,11 @@
 
   onMount(() => {
     window.addEventListener('ws-focus-key-search', onFocusKeySearch);
-    window.addEventListener('ws-refresh', onRefreshEvent);
+    window.addEventListener('ws-refresh', refreshKeys);
   });
   onDestroy(() => {
     window.removeEventListener('ws-focus-key-search', onFocusKeySearch);
-    window.removeEventListener('ws-refresh', onRefreshEvent);
+    window.removeEventListener('ws-refresh', refreshKeys);
   });
 </script>
 
@@ -173,7 +172,7 @@
     <div class="bar">
       <div class="bar-row">
         <button class="icon-btn" title="返回上一级目录" disabled={!st.folderPath || st.treeMode === 'flat'} on:click={goUp}><Icons name="arrow-left" size={14} /></button>
-        <button class="icon-btn" title="刷新 (F5)" on:click={() => doBrowse(true)}><span class:spinning={st.loading || st.loadingMore}><Icons name="refresh" size={14} /></span></button>
+        <button class="icon-btn" title="刷新 (F5)" on:click={refreshKeys}><span class:spinning={st.loading || st.loadingMore}><Icons name="refresh" size={14} /></span></button>
         <nav class="crumbs" aria-label="键路径面包屑">
           <button class="crumb" on:click={() => enterFolder('')}>{conn?.name || '实例'}</button>
           <span class="sep">/</span>
@@ -209,13 +208,13 @@
             class="key-search"
             value={st.pattern}
             placeholder={st.mode === 'exact' ? '输入完整 Key 名称（按字面精确查找，不解释通配符）' : st.mode === 'glob' ? 'Redis 通配符，例如 user:*:profile' : '搜索 Key 名称（Ctrl+Shift+F）'}
-            on:input={(e) => updateDbTab(tab.id, { pattern: (e.currentTarget as HTMLInputElement).value })}
+            on:input={(e) => setPattern(e.currentTarget.value)}
             on:keydown={onSearchKey}
           />
           {#if st.pattern}
-            <button class="field-clear" title="清空" on:click={() => { updateDbTab(tab.id, { pattern: '' }); void browseTab(tab.id, { reset: true, pattern: '' }); }}><Icons name="close" size={11} /></button>
+            <button class="field-clear" title="清空" on:click={() => setPattern('')}><Icons name="close" size={11} /></button>
           {/if}
-          <button class="btn primary" on:click={submitSearch}><Icons name="search" size={12} /> 搜索</button>
+          <button class="btn primary" disabled={!st.pattern.trim()} on:click={submitSearch}><Icons name="search" size={12} /> 搜索</button>
         </div>
         <select class="type-select" value={st.typeFilter} title="按类型筛选（服务端 SCAN TYPE）" on:change={(e) => setType((e.currentTarget as HTMLSelectElement).value)}>
           <option value="all">全部类型</option>
@@ -243,7 +242,7 @@
     <div class="split" class:dock-bottom={dock === 'bottom' && st.detailOpen} class:no-detail={!st.detailOpen} bind:this={splitEl}>
       <section class="keys-pane">
         {#if st.loading}
-          <div class="pane-state"><span class="spin"><Icons name="refresh" size={15} /></span> 正在扫描匹配的 Key…</div>
+          <div class="pane-state"><span class="spin"><Icons name="refresh" size={15} /></span> {st.appliedPattern ? '正在搜索 Key…' : '正在加载 Key…'}</div>
         {:else if st.error && !st.loaded}
           <div class="pane-state err">
             <Icons name="alert" size={16} />
@@ -251,15 +250,19 @@
             {#if st.error.includes('代次') || st.error.includes('连接已关闭')}
               <button class="btn primary" on:click={() => reconnectTab(tab.id)}>重新连接</button>
             {:else}
-              <button class="btn" on:click={() => doBrowse(true)}>重试</button>
+              <button class="btn" on:click={refreshKeys}>重试</button>
             {/if}
           </div>
         {:else if st.loaded === 0}
           <div class="pane-state">
             <Icons name="search" size={18} />
             <div>
-              <b>{st.exhausted ? '没有匹配的 Key' : '本批未匹配，可继续加载'}</b>
-              <p>当前条件：{st.mode === 'glob' ? st.pattern || '*' : st.mode === 'exact' ? `精确 “${st.pattern}”` : st.mode === 'prefix' ? `前缀 “${st.pattern}”` : `包含 “${st.pattern || ''}”`}{st.typeFilter !== 'all' ? ` · 类型 ${st.typeFilter}` : ''}。</p>
+              {#if !st.appliedPattern && st.typeFilter === 'all'}
+                <b>{st.exhausted ? '当前 DB 暂无 Key' : '本批暂无 Key，可继续加载'}</b>
+              {:else}
+                <b>{st.exhausted ? '没有匹配的 Key' : '本批未匹配，可继续加载'}</b>
+                <p>当前条件：{st.appliedPattern ? (st.mode === 'glob' ? 'Glob' : st.mode === 'exact' ? '精确' : st.mode === 'prefix' ? '前缀' : '包含') + ' “' + st.appliedPattern + '”' : '全部 Key'}{st.typeFilter !== 'all' ? ` · 类型 ${st.typeFilter}` : ''}。</p>
+              {/if}
             </div>
           </div>
         {:else if st.scope && st.sessionId != null}
@@ -273,23 +276,25 @@
         {/if}
 
         {#if st.error && st.loaded}<div class="append-error">{st.error}</div>{/if}
-        <div class="pane-foot">
-          <span title="当前浏览会话已去重的 Key 数">
-            已加载 <b>{st.loaded.toLocaleString()}</b>
-            {#if st.exhausted}<span class="done">· 已完成</span>{:else}<span class="more-note">· 未扫完</span>{/if}
-          </span>
-          <span class="spacer"></span>
-          {#if !st.exhausted && !st.loading && st.sessionId != null}
-            {#if st.loadAll}
-              <button class="btn" title="完成在途批次后停止" on:click={() => updateDbTab(tab.id, { loadAll: false })}>停止加载</button>
-            {:else}
-              <button class="btn" disabled={st.loadingMore} on:click={() => loadMoreKeys(tab.id)}>
-                {st.loadingMore ? '扫描中…' : '加载更多'}
-              </button>
-              <button class="btn" disabled={st.loadingMore} title="连续扫描当前查询，直到游标结束，可随时停止" on:click={() => loadMoreKeys(tab.id, true)}>加载全部</button>
+        {#if st.sessionId != null}
+          <div class="pane-foot">
+            <span title="当前浏览会话已去重的 Key 数">
+              已加载 <b>{st.loaded.toLocaleString()}</b>
+              {#if st.exhausted}<span class="done">· 已完成</span>{:else}<span class="more-note">· 未扫完</span>{/if}
+            </span>
+            <span class="spacer"></span>
+            {#if !st.exhausted && !st.loading}
+              {#if st.loadAll}
+                <button class="btn" title="完成在途批次后停止" on:click={() => updateDbTab(tab.id, { loadAll: false })}>停止加载</button>
+              {:else}
+                <button class="btn" disabled={st.loadingMore} on:click={() => loadMoreKeys(tab.id)}>
+                  {st.loadingMore ? '扫描中…' : '加载更多'}
+                </button>
+                <button class="btn" disabled={st.loadingMore} title="连续扫描当前查询，直到游标结束，可随时停止" on:click={() => loadMoreKeys(tab.id, true)}>加载全部</button>
+              {/if}
             {/if}
-          {/if}
-        </div>
+          </div>
+        {/if}
       </section>
 
       {#if st.detailOpen}

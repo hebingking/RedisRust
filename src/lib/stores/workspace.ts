@@ -295,6 +295,8 @@ export interface DbTabState {
   connectError: string | null;
 
   pattern: string;
+  /** 当前列表实际使用的名称条件。空串表示按 DB 分批浏览，与输入框草稿分开。 */
+  appliedPattern: string;
   mode: BrowseMode;
   typeFilter: string;
   delimiter: string;
@@ -337,7 +339,8 @@ function emptyDbTab(tab: WsTab): DbTabState {
     connecting: false,
     connectError: null,
     pattern: '',
-    mode: 'contains',
+    appliedPattern: '',
+    mode: 'exact',
     typeFilter: 'all',
     delimiter: prefs.delimiter,
     treeMode: 'tree',
@@ -479,11 +482,10 @@ export function escapeGlob(s: string): string {
   return s.replace(/([*?[\]\\])/g, '\\$1');
 }
 
-function buildGlobalPattern(query: string, mode: BrowseMode): { pattern: string; exact: boolean } {
-  const q = query;
-  if (mode === 'glob') return { pattern: q.trim() ? q : '*', exact: false };
-  if (mode === 'exact') return { pattern: q, exact: true };
+function buildGlobalPattern(q: string, mode: BrowseMode): { pattern: string; exact: boolean } {
   if (!q) return { pattern: '*', exact: false };
+  if (mode === 'glob') return { pattern: q, exact: false };
+  if (mode === 'exact') return { pattern: q, exact: true };
   if (mode === 'prefix') return { pattern: `${escapeGlob(q)}*`, exact: false };
   return { pattern: `*${escapeGlob(q)}*`, exact: false };
 }
@@ -509,12 +511,19 @@ export async function browseTab(tabId: string, opts: { reset?: boolean; all?: bo
   const scope = cur.scope;
   const reset = opts.reset ?? true;
   if (!reset && (cur.loading || cur.loadingMore || cur.exhausted || cur.sessionId == null)) return;
-  const token = ++sequence;
-  const current = () => get(dbTabs)[tabId]?.browseToken === token;
-  let sessionId = cur.sessionId;
   const pattern = opts.pattern ?? cur.pattern;
   const mode = opts.mode ?? cur.mode;
   const typeFilter = opts.type ?? cur.typeFilter;
+  const appliedPattern = pattern.trim() ? pattern : '';
+  // 未提交过名称搜索时，清空草稿或切换搜索方式不重置浏览游标。
+  const editingSearch = opts.pattern !== undefined || opts.mode !== undefined;
+  if (reset && editingSearch && !appliedPattern && !cur.appliedPattern && typeFilter === cur.typeFilter) {
+    updateDbTab(tabId, { pattern, mode });
+    return;
+  }
+  const token = ++sequence;
+  const current = () => get(dbTabs)[tabId]?.browseToken === token;
+  let sessionId = cur.sessionId;
   if (reset) {
     releaseSession(scope, sessionId);
     void stopContentSearch(tabId, true);
@@ -522,7 +531,7 @@ export async function browseTab(tabId: string, opts: { reset?: boolean; all?: bo
   updateDbTab(tabId, {
     browseToken: token, loading: reset, loadingMore: !reset, loadAll: !!opts.all, error: null,
     ...(reset ? {
-      pattern, mode, typeFilter, delimiter: opts.delimiter ?? cur.delimiter,
+      pattern, appliedPattern, mode, typeFilter, delimiter: opts.delimiter ?? cur.delimiter,
       loaded: 0, sessionId: null, exhausted: false, scanned: 0, folderPath: '', crumbs: [],
       selectedKeyB64: null, detail: null, detailError: null, detailOpen: false, detailToken: ++sequence,
       detailLoading: false, search: null,
@@ -531,7 +540,7 @@ export async function browseTab(tabId: string, opts: { reset?: boolean; all?: bo
   try {
     if (reset) {
       sessionId = await tauriInvoke<number>('start_browse', {
-        scope, ...buildGlobalPattern(pattern, mode), keyType: typeFilter === 'all' ? null : typeFilter,
+        scope, ...buildGlobalPattern(appliedPattern, mode), keyType: typeFilter === 'all' ? null : typeFilter,
       });
       if (!current()) return releaseSession(scope, sessionId);
       updateDbTab(tabId, { sessionId });

@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { get } from 'svelte/store';
 import { keyWindow, ROW_HEIGHT } from '../../src/lib/stores/keyWindow';
-import { browseTab, closeTab, dbTabs, loadMoreKeys, tabs, updateDbTab, type DbTabState } from '../../src/lib/stores/workspace';
+import { browseTab, closeTab, dbTabs, loadMoreKeys, prepareDbTab, tabs, updateDbTab } from '../../src/lib/stores/workspace';
 import { tauriInvoke } from '../../src/lib/stores/redis';
 
 vi.mock('../../src/lib/stores/redis', async () => {
@@ -34,16 +34,62 @@ describe('浏览会话', () => {
   const scope = { connectionId: 'test', connectionEpoch: '2', db: 7 };
   const current = () => get(dbTabs)[id];
   beforeEach(() => {
-    invoke.mockReset();
+    invoke.mockReset().mockResolvedValue(null);
     tabs.set([{ id, kind: 'db', connectionId: 'test', db: 7, title: 'test', pinned: false }]);
-    dbTabs.set({ [id]: { scope, pattern: '', typeFilter: 'all', mode: 'contains', delimiter: ':' } as DbTabState });
+    dbTabs.set({});
+    prepareDbTab(id);
+    updateDbTab(id, { scope });
+  });
+
+  it('搜索默认精确，普通浏览先加载一批，空白输入和切换模式不影响翻页', async () => {
+    expect(current().mode).toBe('exact');
+    invoke.mockResolvedValueOnce(11)
+      .mockResolvedValueOnce({ loaded: 300, scanned: 300, exhausted: false })
+      .mockResolvedValueOnce({ loaded: 1300, scanned: 1300, exhausted: false });
+    await browseTab(id);
+    expect(invoke).toHaveBeenCalledWith('start_browse', { scope, pattern: '*', exact: false, keyType: null });
+    expect(invoke).toHaveBeenLastCalledWith('append_browse', { scope, sessionId: 11, count: 300 });
+    updateDbTab(id, { pattern: 'draft' });
+    await browseTab(id, { pattern: '' });
+    for (const mode of ['glob', 'contains', 'prefix', 'exact'] as const) {
+      await browseTab(id, { mode, pattern: '   ' });
+      expect(current()).toMatchObject({ mode, sessionId: 11, loaded: 300, exhausted: false });
+    }
+    expect(invoke).toHaveBeenCalledTimes(2);
+    await loadMoreKeys(id);
+    expect(invoke).toHaveBeenLastCalledWith('append_browse', { scope, sessionId: 11, count: 1000 });
+    expect(current().loaded).toBe(1300);
+  });
+
+  it('精确查找保留首尾空格和星号，清空已提交的搜索恢复普通浏览及类型筛选', async () => {
+    invoke.mockResolvedValueOnce(11).mockResolvedValueOnce({ loaded: 1, scanned: 1, exhausted: true });
+    await browseTab(id, { pattern: ' a*b ', type: 'hash' });
+    expect(invoke).toHaveBeenCalledWith('start_browse', expect.objectContaining({ pattern: ' a*b ', exact: true }));
+    invoke.mockClear().mockResolvedValueOnce(null).mockResolvedValueOnce(12)
+      .mockResolvedValueOnce({ loaded: 300, scanned: 300, exhausted: false });
+    await browseTab(id, { pattern: '' });
+    expect(invoke).toHaveBeenCalledWith('release_browse', { scope, sessionId: 11 });
+    expect(invoke).toHaveBeenCalledWith('start_browse', { scope, pattern: '*', exact: false, keyType: 'hash' });
+    expect(current()).toMatchObject({ mode: 'exact', pattern: '', sessionId: 12, loaded: 300, exhausted: false });
+  });
+
+  it('在搜索返回前清空，迟到的会话不覆盖恢复的列表', async () => {
+    let finish!: (id: number) => void;
+    invoke.mockImplementationOnce(() => new Promise<number>(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce(20).mockResolvedValueOnce({ loaded: 301, scanned: 301, exhausted: false });
+    const pending = browseTab(id, { pattern: 'test' });
+    await browseTab(id, { pattern: '' });
+    finish(19);
+    await pending;
+    expect(invoke).toHaveBeenLastCalledWith('release_browse', { scope, sessionId: 19 });
+    expect(current()).toMatchObject({ pattern: '', loading: false, sessionId: 20, loaded: 301 });
   });
 
   it('默认只加载一批，翻页沿用提交的条件，只保留统计和会话标识', async () => {
     invoke.mockResolvedValueOnce(12)
       .mockResolvedValueOnce({ loaded: 301, scanned: 301, exhausted: false })
       .mockResolvedValueOnce({ loaded: 1305, scanned: 1305, exhausted: false });
-    await browseTab(id, { pattern: 'a*b' });
+    await browseTab(id, { mode: 'contains', pattern: 'a*b' });
     expect(invoke).toHaveBeenCalledTimes(2);
     expect(invoke).toHaveBeenCalledWith('start_browse', expect.objectContaining({ pattern: '*a\\*b*' }));
     updateDbTab(id, { pattern: 'changed' });
