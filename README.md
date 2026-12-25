@@ -128,6 +128,21 @@ No. See [Download](#download).
 
 ## Build from source
 
+### Windows x64 一键打包
+
+双击根目录的 [build.cmd](build.cmd)，或在 PowerShell 运行 `.\build.cmd --no-pause`。脚本会在项目根目录的 `dist` 文件夹生成两个文件。文件名中的版本取自 `src-tauri/tauri.conf.json`。
+
+| 输出文件 | 用途 |
+| --- | --- |
+| `RedisRust-<版本>-x64.exe` | 免安装版，双击运行，电脑需有 Microsoft Edge WebView2 运行时 |
+| `RedisRust-<版本>-x64-setup.exe` | 简体中文或英文安装向导，安装到当前用户，缺少 WebView2 时联网补装 |
+
+构建机需要 Node.js 20+、npm、Rust 稳定版 MSVC x64 工具链和 Visual Studio 的“使用 C++ 的桌面开发”工作负载（含 Windows SDK）。首次打包需要联网下载缺失的依赖及 NSIS 工具。若未安装 Rust MSVC 工具链，运行 `rustup toolchain install stable-x86_64-pc-windows-msvc`。
+
+[build.ps1](build.ps1) 在首次缺少本地 Tauri CLI 时运行 `npm ci`，随后编译 Release 版，并用同一个 EXE 制作 NSIS 安装包。重新打包同一版本前请先关闭从 `dist` 启动的程序。同版本文件会被覆盖，旧版本和 Cargo 编译缓存会保留。输出文件默认没有代码签名。
+
+### Other platforms
+
 Requirements: [Rust](https://rustup.rs/) (stable), [Node.js](https://nodejs.org/) 20+, and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for your OS.
 
 ```bash
