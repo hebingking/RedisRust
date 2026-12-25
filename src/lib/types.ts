@@ -80,6 +80,7 @@ export interface StreamEntry {
 
 export interface StreamGroup {
   name: string;
+  name_b64: string;
   consumers: number;
   pending: number;
   last_delivered_id: string;
@@ -89,8 +90,29 @@ export interface StreamGroup {
   lag: number | null;
 }
 
+export interface StreamConsumer {
+  name: string;
+  name_b64: string;
+  pending: number;
+  idle_ms: number | null;
+  inactive_ms: number | null;
+}
+
+export interface PendingMessage {
+  id: string;
+  consumer: string;
+  idle_ms: number;
+  deliveries: number;
+}
+
+export interface PendingPage {
+  rows: PendingMessage[];
+  next_start: string | null;
+}
+
 export interface StreamData {
   length: number;
+  group_count: number | null;
   first_id: string | null;
   last_id: string | null;
   last_generated_id: string | null;
@@ -378,11 +400,14 @@ export interface ContentRequest {
   query: string;
   minId?: string;
   maxId?: string;
+  ascending?: boolean;
   globPattern?: string;
   scanPrefix?: string;
 }
 
 export interface ContentBatch {
+  bytes: number;
+  hitBytes: number;
   seq: number;
   rows: ContentRow[];
   scanned: number;

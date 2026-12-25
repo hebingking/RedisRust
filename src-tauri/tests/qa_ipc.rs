@@ -302,11 +302,14 @@ const WRITE_COMMANDS: [&str; 39] = [
 ];
 
 /// Commands that only read from Redis.
-const READ_COMMANDS: [&str; 27] = [
+const READ_COMMANDS: [&str; 36] = [
     "get_connections", "get_server_info", "scan_keys", "search_keys", "get_key_detail", "bullmq_discover",
     "bullmq_queue_counts", "bullmq_list_jobs", "bullmq_get_job", "get_stream_entries", "get_keyspace",
     "connection_epoch", "list_databases", "get_instance_overview", "slowlog_get", "browse_keys",
+    "start_browse", "append_browse", "browse_window", "release_browse", "estimate_db_memory",
     "get_key_meta_batch", "get_key_detail_scoped", "start_content_search", "read_content_batch",
+    "stream_range_page",
+    "stream_groups_scoped", "stream_consumers_scoped", "stream_pending_page",
     "stop_content_search", "start_analysis", "control_analysis", "get_analysis", "analysis_page",
     "export_analysis", "release_analysis",
 ];

@@ -4,6 +4,7 @@ use crate::redis_client::{RedisConnection, RedisState};
 use redis::Value;
 use serde::Serialize;
 use tauri::State;
+pub mod groups;
 
 /// Entries loaded with the key detail and per "Load older" page by default.
 pub const STREAM_PAGE: usize = 100;
@@ -19,6 +20,7 @@ pub struct StreamEntry {
 #[derive(Serialize, Debug, Clone, PartialEq)]
 pub struct StreamGroup {
     pub name: String,
+    pub name_b64: String,
     pub consumers: u64,
     pub pending: u64,
     pub last_delivered_id: String,
@@ -31,6 +33,7 @@ pub struct StreamGroup {
 #[derive(Serialize, Debug, Clone)]
 pub struct StreamData {
     pub length: u64,
+    pub group_count: Option<u64>,
     pub first_id: Option<String>,
     pub last_id: Option<String>,
     pub last_generated_id: Option<String>,
@@ -69,6 +72,19 @@ fn val_u64(v: &Value) -> Option<u64> {
     match v {
         Value::Int(i) => u64::try_from(*i).ok(),
         other => val_str(other)?.parse().ok(),
+    }
+}
+
+// 使用原始字节作为后续查询参数，显示名可以含转义字符。
+fn stream_name(v: &Value) -> (String, String) {
+    use super::scope::{b64_encode, display_bytes};
+    match v {
+        Value::BulkString(bytes) => (display_bytes(bytes), b64_encode(bytes)),
+        _ => {
+            let name = val_str(v).unwrap_or_default();
+            let id = b64_encode(name.as_bytes());
+            (name, id)
+        }
     }
 }
 
@@ -122,6 +138,7 @@ fn parse_groups(v: Value) -> Vec<StreamGroup> {
         .map(|g| {
             let mut grp = StreamGroup {
                 name: String::new(),
+                name_b64: String::new(),
                 consumers: 0,
                 pending: 0,
                 last_delivered_id: String::new(),
@@ -130,7 +147,7 @@ fn parse_groups(v: Value) -> Vec<StreamGroup> {
             };
             for (k, v) in as_pairs(g) {
                 match k.as_str() {
-                    "name" => grp.name = val_str(&v).unwrap_or_default(),
+                    "name" => (grp.name, grp.name_b64) = stream_name(&v),
                     "consumers" => grp.consumers = val_u64(&v).unwrap_or(0),
                     "pending" => grp.pending = val_u64(&v).unwrap_or(0),
                     "last-delivered-id" => grp.last_delivered_id = val_str(&v).unwrap_or_default(),
@@ -148,6 +165,7 @@ fn parse_groups(v: Value) -> Vec<StreamGroup> {
 #[derive(Default, Debug, PartialEq)]
 struct StreamInfo {
     length: u64,
+    group_count: Option<u64>,
     first_id: Option<String>,
     last_id: Option<String>,
     last_generated_id: Option<String>,
@@ -158,6 +176,7 @@ fn parse_stream_info(v: Value) -> StreamInfo {
     for (k, v) in as_pairs(v) {
         match k.as_str() {
             "length" => info.length = val_u64(&v).unwrap_or(0),
+            "groups" => info.group_count = val_u64(&v),
             "last-generated-id" => info.last_generated_id = val_str(&v),
             "first-entry" => info.first_id = parse_entry(v).map(|e| e.id),
             "last-entry" => info.last_id = parse_entry(v).map(|e| e.id),
@@ -209,15 +228,24 @@ async fn read_page(conn: &RedisConnection, key: &str, before: Option<&str>, coun
     Ok(StreamPage { entries, next_before })
 }
 
-/// Everything the stream view needs in one go (three reads issued concurrently).
+/// 旧版命令仍返回完整组列表。工作区在进入消费者组标签时单独读取。
 pub async fn load_stream(conn: &RedisConnection, key: &str) -> Result<StreamData, String> {
-    let mut info_cmd = redis::cmd("XINFO");
-    info_cmd.arg("STREAM").arg(key);
     let mut groups_cmd = redis::cmd("XINFO");
     groups_cmd.arg("GROUPS").arg(key);
-    let (info, groups, page) = futures::join!(
-        conn.query::<Value>(&info_cmd),
+    let (data, groups) = futures::join!(
+        load_stream_preview(conn, key),
         conn.query::<Value>(&groups_cmd),
+    );
+    let mut data = data?;
+    data.groups = groups.map(parse_groups).unwrap_or_default();
+    Ok(data)
+}
+
+pub async fn load_stream_preview(conn: &RedisConnection, key: &str) -> Result<StreamData, String> {
+    let mut info_cmd = redis::cmd("XINFO");
+    info_cmd.arg("STREAM").arg(key);
+    let (info, page) = futures::join!(
+        conn.query::<Value>(&info_cmd),
         read_page(conn, key, None, STREAM_PAGE),
     );
     let page = page?;
@@ -232,6 +260,7 @@ pub async fn load_stream(conn: &RedisConnection, key: &str) -> Result<StreamData
                 .map_err(e2s)?;
             StreamInfo {
                 length,
+                group_count: None,
                 first_id: parse_entries(first).into_iter().next().map(|e| e.id),
                 last_id: page.entries.first().map(|e| e.id.clone()),
                 last_generated_id: None,
@@ -240,10 +269,11 @@ pub async fn load_stream(conn: &RedisConnection, key: &str) -> Result<StreamData
     };
     Ok(StreamData {
         length: info.length,
+        group_count: info.group_count,
         first_id: info.first_id,
         last_id: info.last_id,
         last_generated_id: info.last_generated_id,
-        groups: groups.map(parse_groups).unwrap_or_default(),
+        groups: Vec::new(),
         entries: page.entries,
         next_before: page.next_before,
     })
@@ -338,6 +368,7 @@ mod tests {
             info,
             StreamInfo {
                 length: 3,
+                group_count: Some(1),
                 first_id: Some("1-0".into()),
                 last_id: Some("5-0".into()),
                 last_generated_id: Some("5-0".into())

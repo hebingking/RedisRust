@@ -40,7 +40,7 @@
 
   $: groups = buildGroups($savedConnections, filter);
   $: if (menu) {
-    const c = $savedConnections.find((x) => x.id === menu!.id);
+    const c = $savedConnections.find((x) => x.id === menu?.id);
     if (c) editGroup = c.group || '';
   }
 
@@ -333,15 +333,15 @@
 </div>
 
 {#if menu}
-  {@const conn = $savedConnections.find((c) => c.id === menu!.id)}
+  {@const conn = $savedConnections.find((c) => c.id === menu?.id)}
   {#if conn}
     <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
     <div class="menu" style={`left:${menu.x}px; top:${menu.y}px`} on:click|stopPropagation on:contextmenu|preventDefault>
-      <button on:click={() => { closeMenu(); onManage(conn.id); }}>编辑连接</button>
-      <button on:click={() => { closeMenu(); openTab('db', conn.id, conn.db ?? 0); }}>打开默认 DB</button>
-      <button on:click={() => { closeMenu(); openTab('memory', conn.id); }}>内存分析</button>
-      <button on:click={() => { closeMenu(); openTab('slowlog', conn.id); }}>慢日志</button>
-      <button on:click={() => { closeMenu(); openTab('console', conn.id, conn.db ?? 0); }}>命令终端</button>
+      <button on:click={() => { onManage(conn.id); closeMenu(); }}>编辑连接</button>
+      <button on:click={() => { openTab('db', conn.id, conn.db ?? 0); closeMenu(); }}>打开默认 DB</button>
+      <button on:click={() => { openTab('memory', conn.id); closeMenu(); }}>内存分析</button>
+      <button on:click={() => { openTab('slowlog', conn.id); closeMenu(); }}>慢日志</button>
+      <button on:click={() => { openTab('console', conn.id, conn.db ?? 0); closeMenu(); }}>命令终端</button>
       <button on:click={() => duplicate(conn.id)}>复制连接</button>
       <div class="sep"></div>
       <div class="menu-field">
@@ -359,9 +359,9 @@
       </div>
       <div class="sep"></div>
       {#if $connRuntime[conn.id]?.epoch}
-        <button class="danger" on:click={() => { closeMenu(); void disconnect(conn); }}>断开连接</button>
+        <button class="danger" on:click={() => { void disconnect(conn); closeMenu(); }}>断开连接</button>
       {:else}
-        <button on:click={() => { closeMenu(); void connect(conn); }}>连接</button>
+        <button on:click={() => { void connect(conn); closeMenu(); }}>连接</button>
       {/if}
       <button class="danger" on:click={() => remove(conn.id)}>删除连接</button>
     </div>

@@ -1,5 +1,7 @@
 mod redis_client;
 mod commands;
+pub mod search;
+pub use search::worker::run_match_worker;
 mod secrets;
 mod conn_options;
 mod ssh_tunnel;
@@ -17,17 +19,24 @@ use commands::bullmq::*;
 use commands::analysis::{estimate_db_memory, analysis_page, control_analysis, export_analysis, get_analysis, release_analysis, start_analysis, AnalysisState};
 use commands::browse::*;
 use commands::viewport::*;
-use commands::content_search::{read_content_batch, start_content_search, stop_content_search, ContentSearchState};
+use commands::content_search::{read_content_batch, start_content_search, stop_content_search, stream_range_page, ContentSearchState};
 use commands::scope::*;
 use commands::streams::{get_stream_entries, stream_add, stream_delete};
+use commands::streams::groups::{stream_groups_scoped, stream_consumers_scoped, stream_pending_page};
 
 /// Managed state and the command handler: every command the webview can invoke.
 /// Public so the IPC tests (`tests/qa_ipc.rs`) drive exactly the same handler.
 pub fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
+    with_worker(builder, std::env::current_exe().ok())
+}
+
+/// Integration tests run inside a test harness and pass the actual application binary.
+#[doc(hidden)]
+pub fn with_worker<R: tauri::Runtime>(builder: tauri::Builder<R>, worker: Option<std::path::PathBuf>) -> tauri::Builder<R> {
     builder
         .manage(RedisState::new())
         .manage(AnalysisState::default())
-        .manage(ContentSearchState::default())
+        .manage(ContentSearchState::new(worker))
         .invoke_handler(tauri::generate_handler![
             connect_redis,
             disconnect_redis,
@@ -105,6 +114,10 @@ pub fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Bu
             execute_command_scoped,
             start_content_search,
             read_content_batch,
+            stream_range_page,
+            stream_groups_scoped,
+            stream_consumers_scoped,
+            stream_pending_page,
             stop_content_search,
             secrets::secret_store,
             secrets::secret_delete,

@@ -1,6 +1,6 @@
 {
   "name": "redisrust",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "RedisRust - 基于 redis-manager (MIT) 改造的中文桌面 Redis 客户端，支持多 DB 内存分析与增强内容搜索。",
   "keywords": [
     "redis",

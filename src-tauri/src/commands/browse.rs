@@ -4,7 +4,7 @@
 use super::keys::{format_redis_value, parse_command_line, quote_bytes, ArrayItem, HashField, KeyValue, ZSetMember};
 use super::scope::{b64_decode, b64_encode, display_bytes, friendly_redis_error, now_ms, Scope};
 use crate::redis_client::{is_write_command, connection_state_command, RedisState, ScopeCtx, READ_ONLY_ERROR};
-use redis::aio::{ConnectionLike, MultiplexedConnection};
+use redis::aio::MultiplexedConnection;
 use redis::Value;
 use serde::Serialize;
 use std::collections::HashSet;
@@ -456,14 +456,14 @@ pub async fn get_key_meta_batch(
             let r = replies.get(i * 3..i * 3 + 3).unwrap_or(&[]);
             let (type_v, ttl_v, mem_v) = (&r[0], &r[1], &r[2]);
             let mut key_type: Option<String> = None;
-            let mut pttl = Metric::state("pending", "等待");
-            let mut memory = Metric::state("pending", "等待");
+            let pttl;
+            let memory;
 
             match type_v {
                 Value::ServerError(_) => {
                     let m = Metric::error_from(type_v);
                     pttl = m.clone();
-                    memory = m.clone();
+                    memory = m;
                 }
                 v => {
                     let t = val_type(v);
@@ -785,7 +785,7 @@ pub(crate) async fn load_scoped_detail(
             logical_value = Some(total.to_string());
             match std::str::from_utf8(&key) {
                 Ok(k) => {
-                    let data = super::streams::load_stream(conn, k).await?;
+                    let data = super::streams::load_stream_preview(conn, k).await?;
                     truncated = data.next_before.is_some();
                     KeyValue::Stream(data)
                 }
@@ -1190,7 +1190,7 @@ pub async fn execute_command_scoped(state: State<'_, RedisState>, scope: Scope, 
     }
 }
 
-/// 供详情页 HEX 视图使用：把显示字符串还原为 UTF-8 字节的十六进制（仅用于展示）。
+#[cfg(test)]
 pub(crate) fn hex_of_display(s: &str) -> String {
     s.as_bytes().iter().map(|b| format!("{:02x}", b)).collect::<Vec<_>>().join(" ")
 }

@@ -1,5 +1,6 @@
 <script lang="ts">
   import Icons from '$lib/components/Icons.svelte';
+  import ConnectionCardHeader from './ConnectionCardHeader.svelte';
   import { savedConnections } from '$lib/stores/redis';
   import { connRuntime, ensureConnected, openTab } from '$lib/stores/workspace';
   import { notifyError } from '$lib/stores/toast';
@@ -66,11 +67,10 @@
           {@const conn = $savedConnections.find((c) => c.id === rt.connectionId)}
           {#if rt.overview}
             <div class="card inst">
-              <div class="inst-head">
-                <b>{conn?.name || rt.connectionId}</b>
+              <ConnectionCardHeader {conn} fallback={rt.connectionId}>
                 {#if conn?.readOnly}<span class="tag ro">只读</span>{/if}
                 <span class="tag">{rt.overview.mode === 'cluster' ? 'Cluster' : rt.overview.mode === 'sentinel' ? 'Sentinel' : '单机'}</span>
-              </div>
+              </ConnectionCardHeader>
               <div class="ov-grid">
                 <div><span>版本</span><b>{rt.overview.version}</b></div>
                 <div><span>角色</span><b>{rt.overview.role}</b></div>
@@ -125,14 +125,11 @@
         {#each recent as conn (conn.id)}
           {@const rt = $connRuntime[conn.id]}
           <div class="card conn-card">
-            <div class="cc-head">
-              <span class="dot" style={conn.color && conn.color !== 'none' ? `background: var(--tag-${conn.color})` : ''}></span>
-              <b>{conn.name}</b>
+            <ConnectionCardHeader {conn} showDot>
               {#if conn.envTag && conn.envTag !== 'none'}<span class="tag env-{conn.envTag}">{conn.envTag === 'prod' ? '生产' : conn.envTag === 'test' ? '测试' : '开发'}</span>{/if}
               {#if conn.readOnly}<span class="tag ro">只读</span>{/if}
               {#if rt?.epoch}<span class="tag ok">已连接</span>{/if}
-            </div>
-            <div class="cc-url">{conn.url}</div>
+            </ConnectionCardHeader>
             <div class="cc-foot">
               <span class="muted">{conn.group || '默认分组'} · DB{conn.db ?? 0}</span>
               <button class="btn primary" disabled={connectingId === conn.id} on:click={() => connectAndOpen(conn, 'db')}>
@@ -166,10 +163,10 @@
   .hero-actions { margin-left: auto; }
   h2 { font-size: 13px; color: var(--text-secondary); font-weight: 600; margin-bottom: 10px; }
   section { margin-bottom: 24px; }
-  .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
-  .card { background: var(--bg-raised); border: 1px solid var(--border); border-radius: var(--radius-lg); padding: 14px; }
-  .inst-head { display: flex; align-items: center; gap: 7px; margin-bottom: 10px; font-size: 13px; }
-  .tag { font-size: 10.5px; padding: 1px 6px; border-radius: 3px; background: var(--bg-active); color: var(--text-secondary); }
+  .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr)); gap: 12px; }
+  .card { min-width: 0; background: var(--bg-raised); border: 1px solid var(--border); border-radius: var(--radius-lg); padding: 14px; }
+  .inst .ov-grid { margin-top: 10px; }
+  .tag { flex: none; white-space: nowrap; font-size: 10.5px; padding: 1px 6px; border-radius: 3px; background: var(--bg-active); color: var(--text-secondary); }
   .tag.ro { color: var(--warning); background: var(--warning-weak); }
   .tag.ok { color: var(--success); background: var(--success-weak); }
   .tag.env-prod { color: var(--error); background: var(--error-weak); }
@@ -187,10 +184,9 @@
   .blank { display: flex; flex-direction: column; align-items: center; gap: 10px; text-align: center; color: var(--text-muted); padding: 28px 16px; border: 1px dashed var(--border-strong); border-radius: var(--radius-lg); font-size: 12.5px; }
   .blank p { max-width: 460px; line-height: 1.6; }
   .conn-card { display: flex; flex-direction: column; gap: 7px; }
-  .cc-head { display: flex; align-items: center; gap: 6px; font-size: 13px; }
-  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--text-faint); display: inline-block; flex-shrink: 0; }
-  .cc-url { font-family: var(--font-mono); font-size: 11.5px; color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .cc-foot { display: flex; align-items: center; justify-content: space-between; margin-top: 4px; }
+  .cc-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: auto; padding-top: 4px; }
+  .cc-foot .muted { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .cc-foot .btn { flex: none; }
   .muted { color: var(--text-muted); font-size: 11.5px; }
   .btn { display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 11px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-panel); color: var(--text-primary); font-size: 12px; cursor: pointer; }
   .btn:hover { background: var(--bg-hover); }

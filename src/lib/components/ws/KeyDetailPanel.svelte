@@ -23,7 +23,9 @@
     startContentSearch,
     stopContentSearch,
     clearContentSearch,
-    showMoreHits,
+    pauseContentSearch,
+    resumeContentSearch,
+    changeHitPage,
     matchesKind,
     b64DecodeUtf8,
     updateDbTab,
@@ -32,6 +34,11 @@
   } from '$lib/stores/workspace';
   import { savedConnections } from '$lib/stores/redis';
   import { notify } from '$lib/stores/toast';
+  import { contextRange, rangeLabel, shortcuts, streamRange, streamTime, type RangeMode, type StreamSelection } from '$lib/search/streamRange';
+  import { createStreamBrowser, type StreamBrowser } from '$lib/stores/streamBrowser';
+  import StreamTable, { type StreamActions } from './StreamTable.svelte';
+  import StreamGroups from './StreamGroups.svelte';
+  import StreamPager from './StreamPager.svelte';
   import { buildMatcher } from '$lib/search/valueMatcher';
   import type { ScopedKeyDetail, HashField, ZSetMember, StreamData, ArrayItem } from '$lib/types';
 
@@ -45,8 +52,12 @@
   $: kind = detail?.keyType || '';
   $: isString = kind === 'string';
   $: isContainer = matchesKind(kind);
+  let groupsPanel: StreamGroups | undefined;
+  let groupCount: number | null = null;
+  $: viewOptions = kind === 'stream' ? ['content', 'groups', 'meta'] as const
+    : isString ? ['content', 'json', 'hex', 'meta'] as const : ['content', 'meta'] as const;
   $: activeView = st?.viewMode || 'content';
-  $: keyReadyKey = detail ? `${detail.keyB64}@${detail.observedAt}` : '';
+  $: keyReadyKey = detail ? `${tab.id}:${st.detailToken}:${detail.keyB64}@${detail.observedAt}` : '';
 
   // ─── 表单状态 ────────────────────────────────────────────────────────────────
   let renameOpen = false;
@@ -91,7 +102,32 @@
   }
   let entryDetail: { id: string; fields: StreamFieldDetail[] } | null = null;
 
-  $: if (keyReadyKey) {
+  let rangeMode: RangeMode = 'all';
+  let timeFrom: HTMLInputElement | undefined;
+  let timeTo: HTMLInputElement | undefined;
+  let ascending = false;
+  let showId = true, showMs = true;
+  let contextBrowser: StreamBrowser | null = null;
+  let contextTitle = '';
+  $: browser = st?.streamBrowser;
+  let rangeFrom = '', rangeTo = '', rangeError = '';
+  let pauseEvery = 0;
+
+  // Only the primitive identity is reactive. Progress patches can invalidate
+  // the detail object without changing the selected key or its observedAt.
+  $: if (keyReadyKey) resetDetail();
+  else { contextBrowser = null; entryDetail = null; }
+
+  function resetDetail() {
+    groupCount = streamData()?.group_count ?? null;
+    const selection = st?.search?.selection ?? st?.streamBrowser?.selection;
+    rangeMode = selection?.range.mode ?? 'all';
+    rangeFrom = selection?.range.from ?? '';
+    rangeTo = selection?.range.to ?? '';
+    ascending = selection?.ascending ?? false;
+    contextBrowser = null;
+    rangeError = '';
+    pauseEvery = st?.search?.pauseEvery ?? 0;
     stringEdit = detail?.value.type === 'String' ? detail.value.data : '';
     stringError = '';
     renameOpen = false;
@@ -108,13 +144,14 @@
     newArrayValue = '';
     localQuery = '';
     localStats = null;
-    searchQuery = '';
-    searchMode = 'text';
+    searchQuery = st?.search?.query ?? '';
+    searchMode = st?.search?.mode ?? 'text';
     entryDetail = null;
   }
 
   const VIEW_LABEL: Record<string, string> = {
     content: '内容',
+    groups: '消费者组',
     json: 'JSON',
     hex: 'HEX',
     meta: '元数据',
@@ -409,8 +446,69 @@
 
   function submitContentSearch() {
     if (!detail) return;
-    void startContentSearch(tab.id, searchMode, searchQuery);
+    rangeError = '';
+    try {
+      let selection: StreamSelection | undefined;
+      if (kind === 'stream') {
+        if (rangeMode === 'time' && (timeFrom?.validity.badInput || timeTo?.validity.badInput)) {
+          throw new Error('请补全日期和时间，或清空该端的输入');
+        }
+        selection = {
+          ...streamRange(rangeMode, rangeFrom, rangeTo), ascending,
+          range: { mode: rangeMode, from: rangeFrom, to: rangeTo },
+        };
+        if (!searchQuery.trim()) {
+          if (!st.scope) return;
+          clearContentSearch(tab.id);
+          updateDbTab(tab.id, { streamBrowser: createStreamBrowser(st.scope, detail.keyB64, selection) });
+          return;
+        }
+      }
+      void startContentSearch(tab.id, searchMode, searchQuery, { pauseEvery, selection });
+    } catch (e) {
+      rangeError = e instanceof Error ? e.message : String(e);
+    }
   }
+
+  function selectRange(mode: RangeMode) {
+    if (mode !== rangeMode) rangeFrom = rangeTo = '';
+    rangeMode = mode;
+    rangeError = '';
+  }
+
+  function selectBoundary(id: string, start: boolean) {
+    // 使用精确 ID，保留同一毫秒内的序号。将另一个手工边界一并转换。
+    const other = start ? rangeTo : rangeFrom;
+    let bound = '';
+    if (other && (rangeMode === 'id' || rangeMode === 'time')) {
+      try {
+        const saved = streamRange(rangeMode, start ? '' : other, start ? other : '');
+        bound = (start ? saved.maxId : saved.minId) ?? '';
+      } catch { /* 丢弃无法解析的另一端 */ }
+    }
+    rangeMode = 'id';
+    rangeFrom = start ? id : bound;
+    rangeTo = start ? bound : id;
+    rangeError = '';
+    contextBrowser = null;
+    if (activeView === 'groups') updateDbTab(tab.id, {viewMode: 'content'});
+    notify(start ? '已设置起始 ID，提交后生效' : '已设置结束 ID，提交后生效');
+  }
+
+  const streamActions: StreamActions = {
+    open: openStreamEntry, copy: copyText, boundary: selectBoundary,
+    context(id, minutes) {
+      if (!st.scope || !detail) return;
+      try {
+        contextBrowser = createStreamBrowser(st.scope, detail.keyB64, {
+          ...contextRange(id, minutes), anchor: id, ascending: false, range: { mode: 'time', from: '', to: '' },
+        });
+        contextTitle = '消息前后 ' + minutes + ' 分钟 · ' + id;
+      } catch (e) {
+        notify(e instanceof Error ? e.message : String(e), 'error');
+      }
+    },
+  };
 
   function onSearchKey(e: KeyboardEvent) {
     if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
@@ -425,6 +523,7 @@
 
   function clearSearch() {
     searchQuery = '';
+    rangeError = '';
     clearContentSearch(tab.id);
   }
 
@@ -438,18 +537,12 @@
     return mode === 'json' ? 'JSON' : mode === 'regex' ? '正则' : '文本';
   }
 
-  function hitTitle(): string {
-    if (!search) return '';
-    if (search.serverPrefilter) return `已扫描 ${search.scanned.toLocaleString()} 条，命中 ${search.hits.length} 条（由 Redis 服务端预筛，无法推知服务端检查总数）`;
-    return `已扫描 ${search.scanned.toLocaleString()} 条，命中 ${search.hits.length} 条`;
-  }
-
-  function searchStatusText(s = search): string {
-    if (!s) return '';
-    if (s.error) return s.error;
-    if (s.scanning) return `正在搜索… 已扫描 ${s.scanned.toLocaleString()} 条，命中 ${s.hits.length} 条`;
-    if (s.exhausted) return `搜索完成：已扫描 ${s.scanned.toLocaleString()} 条，命中 ${s.hits.length} 条`;
-    return `已停止：已扫描 ${s.scanned.toLocaleString()} 条，命中 ${s.hits.length} 条（保留已命中结果）`;
+  function searchStatusText(s: ContentSearchUi) {
+    const label = s.error || (s.pausing ? '正在暂停' : s.paused ? '已暂停' : s.scanning ? '搜索中' : s.exhausted ? '搜索完成' : '已停止');
+    const rate = s.elapsed > 0 ? Math.round(s.scanned * 1000 / s.elapsed) : 0;
+    return [label, (s.serverPrefilter ? '候选 ' : '扫描 ') + s.scanned.toLocaleString() + ' 条',
+      '命中 ' + s.total.toLocaleString() + ' 条', rate.toLocaleString() + ' 条/秒',
+      fmtBytesStatic(s.bytes), (s.elapsed / 1000).toFixed(1) + ' 秒'].join(' · ');
   }
 
   function enterContentSearch() {
@@ -599,7 +692,7 @@
         <span class="type-tag" style={`color:${typeColor(kind)};border-color:${typeColor(kind)}`}>{kind}</span>
         <span class="keyname mono" title={detail.displayName}>{detail.displayName}</span>
         <span class="spacer"></span>
-        <button class="icon-btn" title="刷新详情" on:click={() => reloadDetail(tab.id)}><Icons name="refresh" size={13} /></button>
+        <button class="icon-btn" title={activeView === 'groups' ? '刷新消费者组' : '刷新详情'} on:click={() => activeView === 'groups' ? groupsPanel?.refresh() : reloadDetail(tab.id)}><Icons name="refresh" size={13} /></button>
         <button class="icon-btn" title="复制 Key 名称" on:click={() => copyText(detail.displayName, '已复制 Key 名称')}><Icons name="copy" size={13} /></button>
         <button class="icon-btn" title="关闭详情" on:click={() => closeDetail(tab.id)}><Icons name="close" size={14} /></button>
       </div>
@@ -653,13 +746,18 @@
 
     <!-- 视图切换 -->
     <div class="views">
-      {#each ['content', 'json', 'hex', 'meta'] as v}
-        {#if v === 'content' || v === 'meta' || isString}
-          <button class:on={activeView === v} on:click={() => updateDbTab(tab.id, { viewMode: v as 'content' | 'json' | 'hex' | 'meta' })}>{VIEW_LABEL[v]}</button>
-        {/if}
+      {#each viewOptions as v}
+        <button class:on={activeView === v} aria-pressed={activeView === v} on:click={() => updateDbTab(tab.id, { viewMode: v })}>
+          {kind === 'stream' && v === 'content' ? '消息内容' : VIEW_LABEL[v]}
+          {#if v === 'groups' && groupCount != null}<span class="group-count">{groupCount}</span>{/if}
+        </button>
       {/each}
       <span class="spacer"></span>
-      {#if isContainer}<span class="range-hint">搜索范围：整个容器（服务端分页扫描）</span>{/if}
+      {#if kind === 'stream'}
+        <span class="range-hint">{activeView === 'groups' ? '只读查询' : '按条目 ID 换算本地时间'}</span>
+      {:else if isContainer}
+        <span class="range-hint">搜索范围：整个容器（服务端分页扫描）</span>
+      {/if}
       {#if isString}<span class="range-hint">String 查找范围：已加载内容（前 64 KiB）</span>{/if}
     </div>
 
@@ -712,19 +810,67 @@
                 bind:this={searchEl}
                 class="mono csearch-input"
                 bind:value={searchQuery}
-                placeholder={searchPlaceholder(searchMode)}
+                placeholder={kind === 'stream' && searchMode === 'text' ? '输入关键词搜索，留空按时间浏览' : searchPlaceholder(searchMode)}
                 on:keydown={onSearchKey}
               />
               {#if search?.scanning}
+                <button class="btn" disabled={search.pausing} on:click={() => pauseContentSearch(tab.id)}>暂停</button>
                 <button class="btn danger" on:click={stopSearch}><Icons name="stop" size={12} /> 停止</button>
               {:else}
-                <button class="btn primary" on:click={submitContentSearch}><Icons name="search" size={12} /> 搜索内容</button>
+                <button class="btn primary" on:click={submitContentSearch}><Icons name="search" size={12} /> {kind === 'stream' && !searchQuery.trim() ? '浏览消息' : '搜索内容'}</button>
               {/if}
             </div>
+            {#if kind === 'stream'}
+              <div class="quick-ranges" role="group" aria-label="时间范围">
+                <span>时间范围</span>
+                <button class:on={rangeMode === 'all'} aria-pressed={rangeMode === 'all'} on:click={() => selectRange('all')}>全部</button>
+                {#each shortcuts as [mode, label]}
+                  <button class:on={rangeMode === mode} aria-pressed={rangeMode === mode}
+                    title={mode === 'today' ? '本地零点至提交时' : '最近 ' + label} on:click={() => selectRange(mode)}>{label}</button>
+                {/each}
+                <button class:on={rangeMode === 'time'} aria-pressed={rangeMode === 'time'} on:click={() => selectRange('time')}>自定义</button>
+                <button class:on={rangeMode === 'id'} aria-pressed={rangeMode === 'id'} on:click={() => selectRange('id')}>条目 ID</button>
+              </div>
+              {#if rangeMode === 'time'}
+                <div class="search-options">
+                  <input type="datetime-local" step="1" aria-label="开始时间" bind:this={timeFrom} bind:value={rangeFrom} />
+                  <span>至</span>
+                  <input type="datetime-local" step="1" aria-label="结束时间" bind:this={timeTo} bind:value={rangeTo} />
+                </div>
+              {:else if rangeMode === 'id'}
+                <div class="search-options">
+                  <input class="range-id" aria-label="起始 ID" placeholder="起始 ID（可空）" bind:value={rangeFrom} on:keydown={onSearchKey} />
+                  <span>至</span>
+                  <input class="range-id" aria-label="结束 ID" placeholder="结束 ID（可空）" bind:value={rangeTo} on:keydown={onSearchKey} />
+                </div>
+              {/if}
+            {/if}
+            <div class="search-options">
+              {#if kind === 'stream'}
+                <select aria-label="消息顺序" bind:value={ascending} title="重新提交后生效">
+                  <option value={false}>从新到旧</option>
+                  <option value={true}>从旧到新</option>
+                </select>
+                <label><input type="checkbox" bind:checked={showMs} /> 毫秒</label>
+                <label><input type="checkbox" bind:checked={showId} /> 显示 ID</label>
+              {/if}
+              {#if kind !== 'stream' || searchQuery.trim() || search}
+                <select aria-label="命中后暂停" bind:value={pauseEvery} title="下次搜索生效">
+                  <option value={0}>连续搜索</option>
+                  {#each [1, 10, 50, 100, 200] as count}
+                    <option value={count}>每命中 {count} 条暂停</option>
+                  {/each}
+                </select>
+              {/if}
+            </div>
+            {#if rangeError}<div class="err-text">{rangeError}</div>{/if}
             {#if kind === 'list'}
               <div class="csearch-hint">List 按索引从 0 开始逐批读取，命中行显示原始索引。</div>
             {:else if kind === 'stream'}
-              <div class="csearch-hint">Stream 按紧凑 JSON.stringify(对象) 匹配；字段与值按原组件规则解码。</div>
+              <div class="csearch-hint">关键词留空可浏览。点击正文查看详情，右键查看前后文。{rangeMode === 'time' || rangeMode === 'id' ? '范围含两端，留空不限。' : ''}</div>
+              {#if search?.selection}
+                <div class="applied-range">当前搜索 · {rangeLabel(search.selection, search.selection.range.mode === 'id')} · {search.selection.ascending ? '旧到新' : '新到旧'}</div>
+              {/if}
             {:else if kind === 'array'}
               <div class="csearch-hint">Array 保留真实稀疏索引；文本模式由 ARGREP 预筛，正则/JSON 模式先按前缀预筛再本地校验。</div>
             {/if}
@@ -734,7 +880,8 @@
                 {#if search.scanning}
                   <span class="spin"><Icons name="refresh" size={11} /></span>
                 {/if}
-                <span class:err-text={!!search.error}>{searchStatusText(search)}</span>
+                <span class:err-text={!!search.error} title="字节数为已读取的候选内容大小估算，不含协议开销">{searchStatusText(search)}</span>
+                {#if search.note}<span class="badge warn">{search.note}</span>{/if}
                 {#if search.unchecked > 0}
                   <span class="badge warn" title="单条记录超过 512 KiB 未完整检查，不会被静默判为未命中">有 {search.unchecked} 条超大记录未完整检查</span>
                 {/if}
@@ -742,9 +889,11 @@
                   <span class="badge" title="Redis 服务端 MATCH/GREP 先过滤，无法得知服务端实际检查的候选总数">服务端预筛</span>
                 {/if}
                 <span class="spacer"></span>
-                {#if search.scanning}
+                {#if search.paused}
+                  <button class="btn primary" on:click={() => resumeContentSearch(tab.id)}>{search.note ? '释放结果并继续' : '继续搜索'}</button>
                   <button class="link-btn danger" on:click={stopSearch}>停止</button>
-                {:else}
+                  <button class="link-btn" on:click={clearSearch}>清除搜索</button>
+                {:else if !search.scanning}
                   <button class="link-btn" on:click={submitContentSearch}>重新搜索</button>
                   <button class="link-btn" on:click={clearSearch}>清除搜索</button>
                 {/if}
@@ -752,12 +901,17 @@
               {#if search.hits.length > 0}
                 <div class="hits">
                   <div class="hits-head">
-                    <span>命中 {search.hits.length.toLocaleString()} 条 · 已显示 {Math.min(search.shown, search.hits.length).toLocaleString()} 条 · 每页 200</span>
+                    <span>第 {search.page + 1} / {Math.ceil(search.hits.length / 200)} 页 · 每页 200 条</span>
                     <span class="spacer"></span>
-                    {#if search.hits.length > search.shown}
-                      <button class="btn" on:click={() => showMoreHits(tab.id)}>加载更多命中</button>
-                    {/if}
+                    <button class="btn" disabled={!search.page} on:click={() => search && changeHitPage(tab.id, search.page - 1)}>上一页</button>
+                    <button class="btn" disabled={(search.page + 1) * 200 >= search.hits.length} on:click={() => search && changeHitPage(tab.id, search.page + 1)}>下一页</button>
                   </div>
+                  {#key search.generation + ':' + search.page}
+                  {#if kind === 'stream'}
+                    <div class="stream-results">
+                      <StreamTable rows={search.hits.slice(search.page * 200, (search.page + 1) * 200)} actions={streamActions} {showId} {showMs} />
+                    </div>
+                  {:else}
                   <div class="hits-table-wrap">
                     <table class="data-table hits-table">
                       <thead>
@@ -769,12 +923,10 @@
                           <tr><th>分数</th><th>成员</th></tr>
                         {:else if kind === 'list' || kind === 'array'}
                           <tr><th class="w-idx">索引</th><th>值</th></tr>
-                        {:else if kind === 'stream'}
-                          <tr><th class="w-idx">条目 ID</th><th>字段 / 值</th></tr>
                         {/if}
                       </thead>
                       <tbody>
-                        {#each search.hits.slice(0, search.shown) as hit (hit.hitSeq)}
+                        {#each search.hits.slice(search.page * 200, (search.page + 1) * 200) as hit (hit.hitSeq)}
                           {#if kind === 'hash'}
                             <tr><td class="mono w-f">{hit.field}</td><td class="mono wrap">{hit.value}</td></tr>
                           {:else if kind === 'set'}
@@ -786,33 +938,27 @@
                               <td class="mono w-idx"><button class="idx-btn" title="复制索引" on:click={() => applyHitIndex(hit.index)}>#{hit.index}</button></td>
                               <td class="mono wrap">{hit.value}</td>
                             </tr>
-                          {:else if kind === 'stream'}
-                            <tr>
-                              <td class="mono w-idx">{hit.id}</td>
-                              <td class="mono fields-cell">
-                                <button class="fields-btn" title="点击查看详情" on:click={() => openStreamEntry(hit.id ?? '', hit.fields || [])}>
-                                  {#each hit.fields || [] as [f, v]}
-                                    <span class="pair-line"><b>{f}</b> = {v}</span>
-                                  {/each}
-                                </button>
-                              </td>
-                            </tr>
                           {/if}
                         {/each}
                       </tbody>
                     </table>
                   </div>
+                  {/if}
+                  {/key}
                 </div>
               {:else if search.scanning}
                 <div class="hits-empty">正在扫描候选记录，命中结果会实时显示在这里…</div>
-              {:else if !search.error && search.scanned > 0}
+              {:else if search.exhausted && !search.error}
                 <div class="hits-empty">已扫描 {search.scanned.toLocaleString()} 条，没有找到匹配的内容。</div>
               {/if}
             {/if}
           </div>
 
           <!-- 原始数据（搜索激活时折叠显示为次要区域） -->
-          {#if !search}
+          {#if browser && kind === 'stream'}
+            <StreamPager {browser} actions={streamActions} {showId} {showMs}
+              onExit={() => updateDbTab(tab.id, { streamBrowser: undefined })} />
+          {:else if !search}
             {#if detail.value.type === 'Hash'}
               <div class="data-wrap">
                 <div class="list-meta">共 {detail.size.toLocaleString()} 个字段，已加载 {hashFields().length.toLocaleString()} 个{detail.truncated ? '（预览上限 500，可用上方搜索扫描全部）' : ''}</div>
@@ -933,33 +1079,9 @@
                 <div class="list-meta">
                   共 {sd?.length ?? 0} 条消息；first {sd?.first_id ?? '—'} · last {sd?.last_id ?? '—'} · 已加载最新 {sd?.entries?.length ?? 0} 条
                 </div>
-                {#if sd && sd.groups.length > 0}
-                  <table class="data-table group-table">
-                    <thead><tr><th>消费组</th><th class="w-score">消费者</th><th class="w-score">PEL</th><th>last_delivered_id</th><th class="w-score">lag</th></tr></thead>
-                    <tbody>
-                      {#each sd.groups as g}
-                        <tr><td class="mono">{g.name}</td><td class="mono { 'w-score'}">{g.consumers}</td><td class="mono w-score">{g.pending}</td><td class="mono">{g.last_delivered_id}</td><td class="mono w-score">{g.lag ?? '—'}</td></tr>
-                      {/each}
-                    </tbody>
-                  </table>
+                {#if sd?.entries.length}
+                  <StreamTable rows={sd.entries} actions={streamActions} {showId} {showMs} />
                 {/if}
-                <table class="data-table">
-                  <thead><tr><th class="w-idx">条目 ID</th><th>字段 / 值</th></tr></thead>
-                  <tbody>
-                    {#each sd?.entries ?? [] as e (e.id)}
-                      <tr>
-                        <td class="mono w-idx">{e.id}</td>
-                        <td class="mono fields-cell">
-                          <button class="fields-btn" title="点击查看详情" on:click={() => openStreamEntry(e.id, e.fields)}>
-                            {#each e.fields as [f, v]}
-                              <span class="pair-line"><b>{f}</b> = {v}</span>
-                            {/each}
-                          </button>
-                        </td>
-                      </tr>
-                    {/each}
-                  </tbody>
-                </table>
                 {#if sd && sd.entries.length === 0}<div class="hits-empty">Stream 中暂无消息。</div>{/if}
               </div>
             {:else if detail.value.type === 'Array'}
@@ -984,6 +1106,11 @@
         {:else if detail.value.type === 'Unknown'}
           <div class="hits-empty">{detail.value.data}</div>
         {/if}
+      {:else if activeView === 'groups' && kind === 'stream' && st.scope}
+        {#key keyReadyKey}
+          <StreamGroups bind:this={groupsPanel} scope={st.scope} keyB64={detail.keyB64}
+            actions={streamActions} onCount={n => groupCount = n} />
+        {/key}
       {:else if activeView === 'json'}
         {#if !jsonView.ok}<div class="note"><Icons name="info" size={12} /> {jsonView.error}</div>{/if}
         <pre class="code-view">{jsonView.text}</pre>
@@ -1014,9 +1141,25 @@
     </div>
   {/if}
 
+  {#if contextBrowser}
+    <Modal title={contextTitle} width="min(1080px, 95vw)" closeOnBackdrop onClose={() => contextBrowser = null}>
+      {#key contextBrowser}
+        <StreamPager browser={contextBrowser} actions={streamActions} {showId} {showMs} />
+      {/key}
+    </Modal>
+  {/if}
+
   {#if entryDetail}
+    {@const time = streamTime(entryDetail.id)}
     <Modal title="Stream 条目详情" width="min(820px, 94vw)" maxHeight="86vh" closeOnBackdrop onClose={() => (entryDetail = null)}>
       <div class="entry-detail">
+        {#if time}
+          <div class="entry-id-row">
+            <span class="muted">本地时间</span>
+            <span class="mono">{time}</span>
+            <button class="link-btn" on:click={() => copyText(time, '已复制本地时间')}>复制时间</button>
+          </div>
+        {/if}
         <div class="entry-id-row">
           <span class="muted">条目 ID</span>
           <span class="mono">{entryDetail.id}</span>
@@ -1081,10 +1224,12 @@
   .inline-form.danger-row { color: var(--error); border-color: var(--error); background: var(--error-weak); }
   .note { display: flex; align-items: center; gap: 5px; padding: 5px 12px; font-size: 11.5px; color: var(--warning); background: var(--warning-weak); border-bottom: 1px solid var(--border); }
   .views { display: flex; align-items: center; gap: 2px; padding: 5px 10px 0; border-bottom: 1px solid var(--border); flex-shrink: 0; }
-  .views > button { border: none; background: transparent; color: var(--text-secondary); padding: 5px 10px 7px; font-size: 12px; cursor: pointer; border-bottom: 2px solid transparent; margin-bottom: -1px; display: inline-flex; align-items: center; gap: 4px; }
+  .views > button { white-space: nowrap; flex-shrink: 0; border: none; background: transparent; color: var(--text-secondary); padding: 5px 10px 7px; font-size: 12px; cursor: pointer; border-bottom: 2px solid transparent; margin-bottom: -1px; display: inline-flex; align-items: center; gap: 4px; }
   .views > button:hover { color: var(--text-primary); }
   .views > button.on { color: var(--accent-text); border-bottom-color: var(--accent); font-weight: 600; }
-  .range-hint { font-size: 10.5px; color: var(--text-faint); padding-right: 2px; }
+  .group-count { padding: 1px 5px; border-radius: 8px; background: var(--bg-raised); font-size: 10.5px; font-variant-numeric: tabular-nums; }
+  .views > button.on .group-count { background: var(--accent-weak); }
+  .range-hint { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; font-size: 10.5px; color: var(--text-faint); padding-right: 2px; }
   .dbody { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; }
   .local-search { display: flex; align-items: center; gap: 5px; padding: 7px 10px; border-bottom: 1px solid var(--border); background: var(--bg-raised); flex-wrap: wrap; }
   .local-search select { height: 26px; border: 1px solid var(--border); background: var(--bg-input); color: var(--text-primary); border-radius: 3px; font-size: 12px; padding: 0 4px; outline: none; }
@@ -1101,7 +1246,7 @@
   .ro-note { font-size: 11px; color: var(--warning); padding: 4px 10px; border-top: 1px solid var(--border); }
   .code-view { margin: 0; padding: 10px 12px; font-family: var(--font-mono); font-size: 12px; line-height: 1.6; white-space: pre-wrap; word-break: break-word; color: var(--text-primary); background: var(--bg-code); flex: 1; overflow: auto; }
   .csearch { padding: 8px 10px 6px; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 5px; background: var(--bg-raised); flex-shrink: 0; }
-  .csearch-row { display: flex; align-items: center; gap: 5px; }
+  .csearch-row { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
   .mode-seg { display: inline-flex; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow: hidden; flex-shrink: 0; height: 28px; }
   .mode-seg button { border: none; background: var(--bg-panel); color: var(--text-secondary); font-size: 11.5px; padding: 0 8px; cursor: pointer; display: inline-flex; align-items: center; gap: 3px; }
   .mode-seg button:hover { background: var(--bg-hover); }
@@ -1129,13 +1274,20 @@
   .w-act { width: 104px; white-space: nowrap; }
   .idx-btn { border: none; background: transparent; color: var(--accent-text); cursor: pointer; font-family: var(--font-mono); font-size: 11.5px; padding: 0; }
   .idx-btn:hover { text-decoration: underline; }
-  .fields-cell { padding: 4px 7px; }
-  .fields-btn { display: block; width: 100%; min-width: 0; border: none; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; padding: 1px 0; }
-  .fields-btn:hover .pair-line { color: var(--accent-text); }
-  .pair-line { display: block; max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.55; }
-  .pair-line b { color: var(--text-secondary); font-weight: 600; }
+  .search-options { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; color: var(--text-secondary); font-size: 12px; }
+  .search-options select, .search-options input { font: inherit; color: var(--text-primary); height: 26px; border: 1px solid var(--border); background: var(--bg-input); border-radius: var(--radius-sm); padding: 0 5px; max-width: 100%; }
+  .range-id { width: 155px; }
+  .quick-ranges { display: flex; flex-wrap: wrap; gap: 3px; align-items: center; font-size: 11.5px; color: var(--text-secondary); }
+  .quick-ranges span { margin-right: 3px; }
+  .quick-ranges button { border: 1px solid transparent; background: transparent; color: inherit; border-radius: var(--radius-sm); padding: 3px 6px; font-size: inherit; cursor: pointer; }
+  .quick-ranges button:hover { background: var(--bg-hover); }
+  .quick-ranges button.on { color: var(--accent-text); background: var(--accent-weak); border-color: var(--border-focus); }
+  .search-options label { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
+  .search-options input[type="checkbox"] { height: 14px; accent-color: var(--accent); }
+  .stream-results { display: flex; flex-direction: column; max-height: min(46vh, 540px); border: 1px solid var(--border); border-radius: var(--radius-sm); }
+  .applied-range { font-size: 11px; color: var(--text-secondary); overflow-wrap: anywhere; }
   .entry-detail { display: flex; flex-direction: column; gap: 12px; }
-  .entry-id-row { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-primary); }
+  .entry-id-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12px; color: var(--text-primary); }
   .entry-field { display: flex; flex-direction: column; gap: 6px; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow: hidden; }
   .entry-field-head { display: flex; align-items: center; gap: 8px; padding: 6px 9px; background: var(--bg-raised); font-size: 12px; }
   .entry-field-err { color: var(--error); font-size: 11.5px; padding: 0 9px; }
@@ -1145,7 +1297,6 @@
   .cell-input.grow { flex: 1; }
   .score-input { width: 90px; flex-shrink: 0; }
   .add-row { display: flex; align-items: center; gap: 6px; padding: 8px 10px; border-top: 1px solid var(--border); background: var(--bg-raised); flex-shrink: 0; }
-  .group-table { margin-bottom: 8px; }
   .hex-wrap { padding: 10px 12px; font-family: var(--font-mono); font-size: 11.5px; line-height: 1.65; overflow: auto; }
   .hex-line { display: flex; gap: 14px; white-space: nowrap; }
   .hex-off { color: var(--text-faint); width: 72px; flex-shrink: 0; }

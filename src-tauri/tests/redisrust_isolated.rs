@@ -52,7 +52,7 @@ struct Ui {
 }
 
 fn new_ui() -> Ui {
-    let app = redisrust_lib::with_commands(mock_builder()).build(mock_context(noop_assets())).expect("mock app");
+    let app = redisrust_lib::with_worker(mock_builder(), Some(env!("CARGO_BIN_EXE_redisrust").into())).build(mock_context(noop_assets())).expect("mock app");
     let wv = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().expect("mock webview");
     Ui { app, wv }
 }
@@ -182,6 +182,62 @@ fn c(args: &[&str]) -> redis::Cmd {
 
 fn flushall(url: &str) {
     seed(url, 0, &[c(&["FLUSHALL"])]);
+}
+
+#[test]
+fn stream_group_diagnostics_are_scoped_and_read_only() {
+    let Some(url) = test_url() else { return };
+    let _guard = lock();
+    // 仅在隔离实例准备两位消费者和三条未确认消息。
+    let key = "qa:pel";
+    seed(&url, 1, &[
+        c(&["DEL", key]),
+        c(&["XADD", key, "1000-0", "k", "a"]),
+        c(&["XADD", key, "1000-1", "k", "b"]),
+        c(&["XADD", key, "1000-2", "k", "c"]),
+        c(&["XGROUP", "CREATE", key, "g", "0"]),
+        c(&["XREADGROUP", "GROUP", "g", "one", "COUNT", "2", "STREAMS", key, ">"]),
+        c(&["XREADGROUP", "GROUP", "g", "two", "COUNT", "1", "STREAMS", key, ">"]),
+    ]);
+    let ui = new_ui();
+    ui.connect_as("pel", &url, None, None);
+    ui.ok("set_read_only", json!({"id":"pel", "readOnly":true}));
+    let epoch = ui.epoch("pel");
+    let sc = ui.scope("pel", &epoch, 1);
+    let detail = ui.detail(&sc, key.as_bytes()).unwrap();
+    assert_eq!(detail["value"]["data"]["group_count"], 1);
+    assert_eq!(detail["value"]["data"]["groups"], json!([]));
+    let args = json!({"scope": sc, "keyB64": b64s(key)});
+    let before = ui.ok("stream_groups_scoped", args.clone());
+    assert_eq!(before[0]["name_b64"], b64s("g"));
+    assert_eq!(before[0]["pending"], 3);
+    let members = ui.ok("stream_consumers_scoped", json!({
+        "scope": sc, "keyB64": b64s(key), "groupB64": b64s("g")
+    }));
+    assert_eq!(members.as_array().unwrap().len(), 2);
+    let page = |start: Option<&str>, owner: Option<&str>, idle: u64| ui.ok("stream_pending_page", json!({
+        "scope": sc, "keyB64": b64s(key), "groupB64": b64s("g"),
+        "start": start, "consumerB64": owner.map(b64s), "minIdleMs":idle, "limit":2
+    }));
+    let first = page(None, None, 0);
+    assert_eq!(first["rows"][0]["id"], "1000-0");
+    assert_eq!(first["rows"][1]["id"], "1000-1");
+    assert_eq!(first["next_start"], "1000-2");
+    let last = page(first["next_start"].as_str(), None, 0);
+    assert_eq!(last["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(last["rows"][0]["id"], "1000-2");
+    assert!(last["next_start"].is_null());
+    assert_eq!(page(None, Some("two"), 0)["rows"][0]["id"], "1000-2");
+    assert_eq!(page(None, None, 86_400_000)["rows"], json!([]));
+    let body = ui.ok("stream_range_page", json!({
+        "scope": sc, "keyB64": b64s(key), "minId":"1000-0", "maxId":"1000-0", "ascending":true, "limit":1
+    }));
+    assert_eq!(body["entries"][0]["fields"][0][1], "a");
+    assert_eq!(page(None, None, 0)["rows"][0]["deliveries"], 1);
+    assert_eq!(ui.ok("stream_groups_scoped", args), before);
+    for bad in [ui.scope("pel", "expired", 1), ui.scope("pel", &epoch, 0)] {
+        assert!(ui.call("stream_groups_scoped", json!({"scope":bad,"keyB64":b64s(key)})).is_err());
+    }
 }
 
 fn mem_usage(url: &str, db: i64, key: &str) -> u64 {
@@ -868,7 +924,7 @@ fn content_search_all_containers() {
         })
     };
 
-    // S02：Hash 文本命中第二行；正则两行都返回（由 Worker 最终判定）
+    // S02：Hash 文本命中第二行；正则在 Rust 匹配 field 或 value
     let (rows, batches, _) = collect_content(&ui, base("hash", "h", "text", "order:"));
     assert_eq!(rows.len(), 1, "文本只应命中 field 含 order: 的行: {:?}", rows);
     assert_eq!(rows[0]["field"], "order:1");
@@ -897,14 +953,16 @@ fn content_search_all_containers() {
 
     // S03：List 分段读取，保留真实下标；命中索引 2000..=2204
     let (rows, batches, _) = collect_content(&ui, base("list", "lst", "text", "needle"));
-    assert_eq!(rows.len(), 2207, "应读取全部 2207 个元素");
+    assert_eq!(batches.iter().map(|b| b["scanned"].as_u64().unwrap()).sum::<u64>(), 2207);
+    assert_eq!(rows.len(), 205, "仅命中行通过 IPC");
+    assert_eq!(batches[0]["serverPrefilter"], false);
     assert!(batches.len() >= 2, "应分批读取");
     let mut indexes: Vec<i64> = rows.iter().map(|r| r["index"].as_i64().unwrap()).collect();
-    assert_eq!(indexes[0], 0);
-    assert_eq!(*indexes.last().unwrap(), 2206);
+    assert_eq!(indexes[0], 2000);
+    assert_eq!(*indexes.last().unwrap(), 2204);
     indexes.sort();
     indexes.dedup();
-    assert_eq!(indexes.len(), 2207, "下标不重不漏");
+    assert_eq!(indexes.len(), 205, "下标不重不漏");
     let hits: Vec<i64> = rows
         .iter()
         .filter(|r| r["value"] == "needle")
@@ -917,16 +975,17 @@ fn content_search_all_containers() {
         assert_eq!(w[1], w[0] + 1);
     }
     // 批次大小自适应不影响结果：首两批合计应覆盖 >2000 条之前的位置
-    assert_eq!(batches[0]["rows"].as_array().unwrap().len(), 2000, "初始批次提示 2000");
+    assert_eq!(batches[0]["scanned"], 2000);
+    assert_eq!(batches[0]["rows"], json!([]));
     // 主动停止：保留已读批次，后续读取报错
     let sid = ui.ok("start_content_search", json!({ "req": base("list", "lst", "text", "needle") })).as_str().unwrap().to_string();
     let first = ui.ok("read_content_batch", json!({ "sessionId": sid, "seq": 1 }));
-    assert_eq!(first["rows"].as_array().unwrap().len(), 2000);
+    assert_eq!(first["rows"], json!([]));
     ui.ok("stop_content_search", json!({ "sessionId": sid }));
     assert!(ui.call("read_content_batch", json!({ "sessionId": sid, "seq": 2 })).is_err(), "停止后不可继续取批");
 
     // S05：Stream 倒序、无重漏；范围边界；ID 不进入正文
-    let (rows, batches, _) = collect_content(&ui, base("stream", "strm", "json", "id=7"));
+    let (rows, batches, _) = collect_content(&ui, base("stream", "strm", "json", "payload"));
     assert_eq!(rows.len(), 405);
     let ids: Vec<&str> = rows.iter().map(|r| r["id"].as_str().unwrap()).collect();
     let mut uniq = ids.clone();
@@ -942,17 +1001,60 @@ fn content_search_all_containers() {
     assert_eq!(fields[0][0], "payload");
     assert!(fields[0][1].as_str().unwrap().contains("\"uid\":9"));
     // ID 范围 [1000-100, 1000-200] 共 101 条
+    let (nested, _, _) = collect_content(&ui, base("stream", "strm", "json", "id=7"));
+    assert_eq!(nested.len(), 9);
     let mut ranged = base("stream", "strm", "text", "plain");
     ranged["minId"] = json!("1000-100");
     ranged["maxId"] = json!("1000-200");
     let (rows, _, _) = collect_content(&ui, ranged);
-    assert_eq!(rows.len(), 101, "范围应包含边界 [100,200]");
+    assert_eq!(rows.len(), 98, "区间内有 3 个不匹配的消息");
     let range_ids: Vec<&str> = rows.iter().map(|r| r["id"].as_str().unwrap()).collect();
     assert!(range_ids.iter().all(|id| *id >= "1000-100" && *id <= "1000-200"));
-    // ID 本身不加入匹配对象：文本查询 "1000-1" 的候选行不因 ID 命中（Worker 侧只匹配 fields JSON）
+    // ID 本身不加入匹配对象
     let (rows, _, _) = collect_content(&ui, base("stream", "strm", "text", "1000-1"));
-    assert!(!rows.is_empty());
-    assert!(rows.iter().all(|r| !r["fields"][0][1].as_str().unwrap().contains("1000-1")), "字段内容不含 ID");
+    assert!(rows.is_empty());
+    let sid = ui.ok("start_content_search", json!({"req":base("stream", "strm", "text", "payload")}));
+    let mut collected = Vec::new();
+    let mut scanned = 0;
+    for seq in 1..=41 {
+        let batch = ui.ok("read_content_batch", json!({"sessionId":sid, "seq":seq, "limit":10}));
+        assert_eq!(batch["serverPrefilter"], false);
+        assert_eq!(batch["exhausted"], seq == 41);
+        assert_eq!(batch["rows"].as_array().unwrap().len(), if seq == 41 {5} else {10});
+        scanned += batch["scanned"].as_u64().unwrap();
+        collected.extend(batch["rows"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap().to_owned()));
+    }
+    assert_eq!(scanned, 405);
+    assert_eq!(collected, ids);
+    ui.ok("stop_content_search", json!({"sessionId":sid}));
+    // 同一毫秒的 405 条消息，正向搜索和无关键词翻页都必须保留完整序号。
+    let mut forward = base("stream", "strm", "text", "payload");
+    forward["ascending"] = json!(true);
+    let (rows, _, _) = collect_content(&ui, forward);
+    assert_eq!(rows.len(), 405);
+    assert!(rows.iter().zip(ids.iter().rev()).all(|(r, id)| r["id"].as_str() == Some(*id)));
+    let window = |ascending: bool, after: Option<&str>| json!({
+        "scope":ui.scope("s1", &epoch, 0), "keyB64":b64s("strm"), "minId":"1000-2",
+        "maxId":"1000-402", "ascending":ascending, "afterId":after, "limit":500
+    });
+    for ascending in [false, true] {
+        let mut page_ids: Vec<String> = Vec::new();
+        for _ in 0..3 {
+            let page = ui.ok("stream_range_page", window(ascending, page_ids.last().map(String::as_str)));
+            let entries = page["entries"].as_array().unwrap();
+            assert!(entries.len() <= 200);
+            page_ids.extend(entries.iter().map(|r| r["id"].as_str().unwrap().to_owned()));
+            assert_eq!(page["hasMore"], json!(page_ids.len() < 401));
+        }
+        if ascending { page_ids.reverse(); }
+        assert_eq!(page_ids.len(), 401);
+        assert!(page_ids.iter().map(String::as_str).eq(ids[2..403].iter().copied()));
+    }
+    assert!(ui.call("stream_range_page", window(true, Some("1000-0"))).is_err());
+    let mut bad = base("stream","strm","text","payload");
+    bad["minId"] = json!("1000-2");
+    bad["maxId"] = json!("1000-1");
+    assert!(ui.call("start_content_search", json!({"req":bad})).is_err());
 
     // S06：Array 稀疏索引按真实索引推进
     let (rows, batches, _) = collect_content(&ui, base("array", "arr", "text", "hit"));
@@ -967,8 +1069,8 @@ fn content_search_all_containers() {
     let (rows, _, _) = collect_content(&ui, rx_req);
     let idx: Vec<i64> = rows.iter().map(|r| r["index"].as_i64().unwrap()).collect();
     assert_eq!(idx, vec![0, 8, 1000]);
-    // Array JSON（无前缀）→ ARSCAN 按索引遍历，保留稀疏索引
-    let (rows, batches, _) = collect_content(&ui, base("array", "arr", "json", "x=1"));
+    // Array 正则（无前缀）→ ARSCAN 按索引遍历，保留稀疏索引
+    let (rows, batches, _) = collect_content(&ui, base("array", "arr", "regex", "/.+/"));
     let mut idx: Vec<i64> = rows.iter().map(|r| r["index"].as_i64().unwrap()).collect();
     idx.sort();
     assert_eq!(idx, vec![0, 8, 1000, 1001], "ARSCAN 遍历保留稀疏索引: {:?}", rows);

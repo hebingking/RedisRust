@@ -65,6 +65,8 @@ try {
         throw "缺少 Rust MSVC 工具链，请运行 rustup toolchain install $toolchain"
     }
     Invoke-BuildStep 'cargo.exe' @('--version')
+    # 先统一项目版本，再由 Tauri 读取清单并以 --locked 编译。
+    Invoke-BuildStep 'node.exe' @('scripts/sync-version.mjs')
     if (!(Test-Path -LiteralPath 'node_modules\.bin\tauri.cmd')) {
         Invoke-BuildStep 'npm.cmd' @('ci')
     }

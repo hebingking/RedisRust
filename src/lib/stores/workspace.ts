@@ -3,6 +3,8 @@ import { tauriInvoke, savedConnections, openSavedBackend, closeConnectionBackend
 import { notifyError, notifySuccess, errorText } from './toast';
 import { buildMatcher } from '$lib/search/valueMatcher';
 import type { ContentRow } from '$lib/search/rowMatcher';
+import type { StreamSelection } from '$lib/search/streamRange';
+import type { StreamBrowser } from './streamBrowser';
 import type {
   ContentBatch,
   ContentRequest,
@@ -262,11 +264,20 @@ export interface ContentSearchUi {
   mode: 'text' | 'regex' | 'json';
   query: string;
   scanning: boolean;
-  stopping: boolean;
+  paused: boolean;
+  pausing: boolean;
+  pauseEvery: number;
+  selection?: StreamSelection;
+  remaining: number;
+  seq: number;
+  total: number;
+  bytes: number;
+  hitBytes: number;
+  elapsed: number;
   startedAt: number;
   scanned: number;
   hits: SearchHit[];
-  shown: number;
+  page: number;
   unchecked: number;
   error: string | null;
   risky: boolean;
@@ -307,10 +318,11 @@ export interface DbTabState {
   detail: ScopedKeyDetail | null;
   detailLoading: boolean;
   detailError: string | null;
-  viewMode: 'content' | 'json' | 'hex' | 'meta';
+  viewMode: 'content' | 'groups' | 'json' | 'hex' | 'meta';
   detailToken: number;
 
   search: ContentSearchUi | null;
+  streamBrowser?: StreamBrowser;
 }
 
 export const dbTabs = writable<Record<string, DbTabState>>({});
@@ -393,7 +405,9 @@ export function updateDbTab(tabId: string, patch: Partial<DbTabState>) {
   dbTabs.update((m) => {
     const cur = m[tabId];
     if (!cur) return m;
-    return { ...m, [tabId]: { ...cur, ...patch } };
+    const next = { ...cur, ...patch };
+    if (next.detailToken !== cur.detailToken || next.search) next.streamBrowser = undefined;
+    return { ...m, [tabId]: next };
   });
 }
 
@@ -553,7 +567,7 @@ export async function selectKey(tabId: string, keyB64: string) {
   const st = get(dbTabs)[tabId];
   if (!st?.scope) return;
   const token = ++sequence;
-  stopSearchLocal(tabId);
+  void stopContentSearch(tabId, true);
   updateDbTab(tabId, {
     selectedKeyB64: keyB64,
     detailOpen: true,
@@ -586,7 +600,7 @@ export async function reloadDetail(tabId: string) {
 
 export function closeDetail(tabId: string) {
   const st = get(dbTabs)[tabId];
-  if (st) stopSearchLocal(tabId);
+  if (st) void stopContentSearch(tabId, true);
   updateDbTab(tabId, { detailToken: ++sequence, detailOpen: false, selectedKeyB64: null, detail: null, detailError: null, search: null });
 }
 
@@ -786,308 +800,135 @@ export function b64DecodeUtf8(b64: string): Uint8Array {
   return out;
 }
 
-// ─── 内容搜索（Rust 取批 + Worker 匹配） ───────────────────────────────────────
+// Rust prefetches and matches. Each tab owns its cursor and at most one pending read.
+const MAX_HITS = 5000;
+const MAX_HIT_BYTES = 16 * 1024 * 1024;
 
-let worker: Worker | null = null;
-let workerReady = false;
-let workerGen = 0;
-let workerMode = 'text';
-let workerQuery = '';
-let workerPending: Map<number, { resolve: (v: number[]) => void; reject: (e: Error) => void; timer: number }> = new Map();
-let batchSeq = 0;
-
-function createWorker() {
-  if (typeof Worker === 'undefined') return null;
-  const w = new Worker(new URL('$lib/search/matcher.worker.ts', import.meta.url), { type: 'module' });
-  w.onmessage = (ev: MessageEvent) => {
-    const msg = ev.data;
-    if (msg.type === 'result') {
-      const p = workerPending.get(msg.seq);
-      if (p) {
-        workerPending.delete(msg.seq);
-        clearTimeout(p.timer);
-        if (msg.generation === workerGen) p.resolve(msg.matched as number[]);
-        else p.resolve([]);
-      }
-    } else if (msg.type === 'error') {
-      const p = workerPending.get(msg.seq);
-      if (p) {
-        workerPending.delete(msg.seq);
-        clearTimeout(p.timer);
-        p.reject(new Error(msg.message || 'Worker 匹配失败'));
-      }
-    }
-  };
-  w.onerror = () => {
-    workerReady = false;
-  };
-  worker = w;
-  workerReady = false;
-  return w;
-}
-
-function terminateWorker() {
-  for (const p of workerPending.values()) {
-    clearTimeout(p.timer);
-    p.reject(new Error('匹配 Worker 已重建'));
-  }
-  workerPending.clear();
-  if (worker) {
-    worker.terminate();
-    worker = null;
-  }
-  workerReady = false;
-}
-
-function initWorker(generation: number, mode: string, query: string): Promise<void> {
-  workerMode = mode;
-  workerQuery = query;
-  return new Promise((resolve, reject) => {
-    if (!worker) createWorker();
-    if (!worker) {
-      reject(new Error('当前环境不支持 Web Worker'));
-      return;
-    }
-    workerGen = generation;
-    let settled = false;
-    const timer = setTimeout(() => {
-      if (!settled) {
-        settled = true;
-        reject(new Error('匹配 Worker 初始化超时'));
-      }
-    }, 2000);
-    const w = worker;
-    const onReady = (ev: MessageEvent) => {
-      if (ev.data?.type === 'ready' && ev.data.generation === generation) {
-        w.removeEventListener('message', onReady);
-        if (!settled) {
-          settled = true;
-          clearTimeout(timer);
-          workerReady = true;
-          resolve();
-        }
-      }
-    };
-    w.addEventListener('message', onReady);
-    w.postMessage({ type: 'init', generation, mode, query });
-  });
-}
-
-async function workerMatch(generation: number, kind: string, rows: ContentRow[]): Promise<number[]> {
-  const attempt = (): Promise<number[]> =>
-    new Promise((resolve, reject) => {
-      if (!worker || !workerReady) {
-        reject(new Error('Worker 未就绪'));
-        return;
-      }
-      const seq = ++batchSeq;
-      const timer = window.setTimeout(() => {
-        const p = workerPending.get(seq);
-        if (p) {
-          workerPending.delete(seq);
-          p.reject(new Error('timeout'));
-        }
-      }, 1000);
-      workerPending.set(seq, { resolve, reject, timer });
-      worker.postMessage({ type: 'batch', generation, seq, kind, rows });
-    });
-  try {
-    return await attempt();
-  } catch (e) {
-    if ((e as Error).message === 'timeout') {
-      // 超时：终止并重建 Worker，不把未完成批次计为已检查；重试一次
-      terminateWorker();
-      createWorker();
-      await initWorker(generation, workerMode, workerQuery);
-      try {
-        return await attempt();
-      } catch (e2) {
-        if ((e2 as Error).message === 'timeout') {
-          throw new Error('内容匹配超时（单批超过 1 秒），已停止搜索并保留已确认命中');
-        }
-        throw e2;
-      }
-    }
-    throw e;
-  }
-}
-
-function stopSearchLocal(tabId: string) {
-  const cur = get(dbTabs)[tabId];
-  if (cur?.search) {
-    patchSearch(tabId, cur.search.generation, { generation: cur.search.generation + 1, scanning: false, stopping: true });
-  }
-}
-
-function isCurrentSearch(tabId: string, generation: number): boolean {
-  return get(dbTabs)[tabId]?.search?.generation === generation;
-}
-
-/** 开始内容搜索；输入为空时只记录 UI 状态。 */
-export async function startContentSearch(tabId: string, mode: 'text' | 'regex' | 'json', query: string) {
-  const st = get(dbTabs)[tabId];
-  const d = st?.detail;
-  if (!st?.scope || !d) return;
-  await stopContentSearch(tabId, true);
-  const gen = (get(dbTabs)[tabId]?.search?.generation ?? 0) + 1;
-  const q = query.trim();
-  if (!q) {
-    updateDbTab(tabId, { search: null });
-    return;
-  }
-  const matcher = buildMatcher(mode, q);
-  const base: ContentSearchUi = {
-    generation: gen,
-    sessionId: null,
-    mode,
-    query: q,
-    scanning: false,
-    stopping: false,
-    startedAt: Date.now(),
-    scanned: 0,
-    hits: [],
-    shown: 200,
-    unchecked: 0,
-    error: null,
-    risky: matcher.risky,
-    exhausted: false,
-    note: null,
-    serverPrefilter: false,
-  };
-  if (matcher.error) {
-    updateDbTab(tabId, { search: { ...base, error: '正则表达式无效' } });
-    return;
-  }
-  if (!matchesKind(d.keyType)) {
-    updateDbTab(tabId, { search: { ...base, error: `类型 ${d.keyType} 不支持三模式内容搜索（String 仅在已加载预览内查找）` } });
-    return;
-  }
-  updateDbTab(tabId, { search: { ...base, scanning: true } });
-  const latest = get(dbTabs)[tabId];
-  if (!latest || latest.search?.generation !== gen) return;
-  try {
-    await initWorker(gen, mode, q);
-    if (!isCurrentSearch(tabId, gen)) return;
-    const req: ContentRequest = {
-      connectionId: st.scope.connectionId,
-      connectionEpoch: st.scope.connectionEpoch,
-      db: st.scope.db,
-      tabId,
-      generation: gen,
-      keyB64: d.keyB64,
-      kind: d.keyType,
-      mode,
-      query: q,
-      globPattern: matcher.globPattern,
-      scanPrefix: matcher.scanPrefix || undefined,
-    };
-    const sessionId = await tauriInvoke<string>('start_content_search', { req });
-    if (!isCurrentSearch(tabId, gen)) {
-      void tauriInvoke('stop_content_search', { sessionId }).catch(() => {});
-      return;
-    }
-    patchSearch(tabId, gen, { sessionId, scanning: true });
-    void pumpSearch(tabId, gen, sessionId, d.keyType, mode, q);
-  } catch (e) {
-    if (isCurrentSearch(tabId, gen)) {
-      patchSearch(tabId, gen, { scanning: false, error: errorText(e) });
-    }
-  }
+function releaseSearch(sessionId: string) {
+  return tauriInvoke('stop_content_search', { sessionId }).catch(() => {});
 }
 
 export function matchesKind(kind: string) {
   return ['hash', 'list', 'set', 'zset', 'stream', 'array'].includes(kind);
 }
 
-async function pumpSearch(tabId: string, generation: number, sessionId: string, kind: string, mode: string, query: string) {
-  let seq = 0;
-  let hitSeq = 0;
+export async function startContentSearch(tabId: string, mode: ContentSearchUi['mode'], query: string,
+  options: { pauseEvery?: number; selection?: StreamSelection } = {}) {
+  const st = get(dbTabs)[tabId];
+  if (!st?.scope || !st.detail) return;
+  void stopContentSearch(tabId, true);
+  const q = query.trim();
+  if (!q) return;
+  const generation = ++sequence;
+  const matcher = buildMatcher(mode, q);
+  const error = matcher.error ? '正则表达式无效' : !matchesKind(st.detail.keyType) ? '此类型不支持容器搜索' : null;
+  const pauseEvery = options.pauseEvery || 0;
+  updateDbTab(tabId, { search: {
+    generation, sessionId: null, mode, query: q, scanning: !error, paused: false, pausing: false,
+    startedAt: Date.now(), elapsed: 0, scanned: 0, hits: [], total: 0, page: 0, bytes: 0, hitBytes: 0,
+    seq: 0, pauseEvery, remaining: pauseEvery, unchecked: 0, error, risky: matcher.risky, exhausted: false,
+    note: null, serverPrefilter: false, selection: options.selection,
+  } });
+  if (error) return;
+  const req: ContentRequest = {
+    ...st.scope, tabId, generation, keyB64: st.detail.keyB64, kind: st.detail.keyType,
+    mode, query: q, minId: options.selection?.minId, maxId: options.selection?.maxId,
+    ascending: options.selection?.ascending ?? false,
+  };
   try {
-    while (isCurrentSearch(tabId, generation)) {
-      const cur = get(dbTabs)[tabId];
-      if (!cur?.search || cur.search.stopping) break;
-      const batch = await tauriInvoke<ContentBatch>('read_content_batch', { sessionId, seq: ++seq });
-      if (!isCurrentSearch(tabId, generation)) break;
-      if (!batch.rows.length && batch.exhausted) {
-        patchSearch(tabId, generation, { scanning: false, exhausted: true, scanned: cur.search.scanned + batch.scanned, unchecked: cur.search.unchecked + batch.unchecked, serverPrefilter: batch.serverPrefilter });
-        break;
-      }
-      let matchedIdx: number[] = [];
-      if (batch.rows.length) {
-        try {
-          matchedIdx = await workerMatch(generation, kind, batch.rows);
-        } catch (e) {
-          if (!isCurrentSearch(tabId, generation)) break;
-          patchSearch(tabId, generation, {
-            scanning: false,
-            error: errorText(e),
-            scanned: get(dbTabs)[tabId]?.search?.scanned ?? cur.search.scanned,
-            unchecked: (get(dbTabs)[tabId]?.search?.unchecked ?? cur.search.unchecked) + batch.unchecked,
-          });
-          void tauriInvoke('stop_content_search', { sessionId }).catch(() => {});
-          return;
-        }
-      }
-      const s = get(dbTabs)[tabId]?.search;
-      if (!s || s.generation !== generation) break;
-      const hits = [...s.hits];
-      for (const i of matchedIdx) {
-        const row = batch.rows[i];
-        if (row) hits.push({ ...row, hitSeq: ++hitSeq });
-      }
-      patchSearch(tabId, generation, {
-        scanned: s.scanned + batch.scanned,
-        hits,
-        unchecked: s.unchecked + batch.unchecked,
-        serverPrefilter: batch.serverPrefilter,
-        ...(batch.exhausted ? { scanning: false, exhausted: true } : {}),
-      });
-      if (batch.exhausted) break;
-      // 让出事件循环，保证停止按钮与 UI 交互可响应
-      await new Promise((r) => setTimeout(r, 0));
+    const sessionId = await tauriInvoke<string>('start_content_search', { req });
+    if (get(dbTabs)[tabId]?.search?.generation !== generation) {
+      void releaseSearch(sessionId);
+      return;
     }
+    patchSearch(tabId, generation, { sessionId });
+    await pumpSearch(tabId, generation, sessionId);
   } catch (e) {
-    if (isCurrentSearch(tabId, generation)) {
-      const s = get(dbTabs)[tabId]?.search;
-      const stopping = !!s?.stopping;
-      if (!stopping) {
-        patchSearch(tabId, generation, { scanning: false, error: errorText(e) });
-      } else if (s) {
-        patchSearch(tabId, generation, { scanning: false, stopping: true });
-      }
-    }
-  } finally {
-    if (isCurrentSearch(tabId, generation)) {
-      const s = get(dbTabs)[tabId]?.search;
-      if (s?.scanning) patchSearch(tabId, generation, { scanning: false });
-    }
+    patchSearch(tabId, generation, { scanning: false, error: errorText(e) });
   }
-  void mode;
-  void query;
 }
 
-/** 停止搜索：使当前代次失效、通知后端释放会话、保留已命中结果。 */
-export async function stopContentSearch(tabId: string, hard = false) {
-  const st = get(dbTabs)[tabId];
-  const s = st?.search;
-  if (!s) return;
-  const sid = s.sessionId;
-  void hard;
-  patchSearch(tabId, s.generation, { generation: s.generation + 1, scanning: false, stopping: true });
-  terminateWorker();
-  if (sid) {
-    try {
-      await tauriInvoke('stop_content_search', { sessionId: sid });
-    } catch {}
+async function pumpSearch(tabId: string, generation: number, sessionId: string) {
+  let lastUpdate = 0;
+  let scanned = 0, unchecked = 0, bytes = 0;
+  const initial = get(dbTabs)[tabId]?.search;
+  if (!initial || initial.generation !== generation) return;
+  let seq = initial.seq;
+  try {
+    for (;;) {
+      const before = get(dbTabs)[tabId]?.search;
+      if (!before || before.generation !== generation) return;
+      const limit = Math.min(200, MAX_HITS - before.hits.length, before.remaining || MAX_HITS);
+      const batch = await tauriInvoke<ContentBatch>('read_content_batch', { sessionId, seq: ++seq, limit });
+      const s = get(dbTabs)[tabId]?.search;
+      if (!s || s.generation !== generation) return;
+      if (batch.seq !== seq) throw new Error('搜索批次顺序异常');
+      scanned += batch.scanned;
+      unchecked += batch.unchecked;
+      bytes += batch.bytes;
+      const now = Date.now();
+      if (!batch.rows.length && !batch.exhausted && !s.pausing && now - lastUpdate < 120) continue;
+      const hits = batch.rows.length
+        ? s.hits.concat(batch.rows.map((row, i) => ({ ...row, hitSeq: s.total + i + 1 })))
+        : s.hits;
+      const hitBytes = s.hitBytes + batch.hitBytes;
+      const remaining = s.pauseEvery ? s.remaining - batch.rows.length : 0;
+      const full = hits.length >= MAX_HITS || hitBytes >= MAX_HIT_BYTES;
+      const paused = !batch.exhausted && (full || s.pausing || (!!s.pauseEvery && remaining === 0));
+      patchSearch(tabId, generation, {
+        seq, hits, hitBytes, remaining, total: s.total + batch.rows.length,
+        scanned: s.scanned + scanned, unchecked: s.unchecked + unchecked, bytes: s.bytes + bytes,
+        elapsed: now - s.startedAt, serverPrefilter: batch.serverPrefilter, exhausted: batch.exhausted,
+        scanning: !paused && !batch.exhausted, paused, pausing: false,
+        sessionId: batch.exhausted ? null : sessionId,
+        note: paused && full ? '达到结果内存或条数上限，继续将释放当前结果' : null,
+      });
+      scanned = unchecked = bytes = 0;
+      lastUpdate = now;
+      if (paused) return;
+      if (batch.exhausted) { void releaseSearch(sessionId); return; }
+    }
+  } catch (e) {
+    const s = get(dbTabs)[tabId]?.search;
+    if (s?.generation === generation) {
+      patchSearch(tabId, generation, { scanning: false, pausing: false, sessionId: null, error: errorText(e),
+        scanned: s.scanned + scanned, unchecked: s.unchecked + unchecked, bytes: s.bytes + bytes });
+    }
+    void releaseSearch(sessionId);
   }
+}
+
+export function pauseContentSearch(tabId: string) {
+  const s = get(dbTabs)[tabId]?.search;
+  if (s?.scanning) patchSearch(tabId, s.generation, { pausing: true });
+}
+
+export function resumeContentSearch(tabId: string) {
+  const s = get(dbTabs)[tabId]?.search;
+  if (!s?.paused || !s.sessionId) return;
+  patchSearch(tabId, s.generation, {
+    ...(s.note ? { hits: [], page: 0, hitBytes: 0 } : {}),
+    paused: false, scanning: true, note: null, remaining: s.remaining || s.pauseEvery,
+    startedAt: Date.now() - s.elapsed,
+  });
+  void pumpSearch(tabId, s.generation, s.sessionId);
+}
+
+export async function stopContentSearch(tabId: string, clear = false) {
+  const s = get(dbTabs)[tabId]?.search;
+  if (!s) return;
+  if (clear) updateDbTab(tabId, { search: null });
+  else patchSearch(tabId, s.generation, {
+    generation: ++sequence, scanning: false, paused: false, pausing: false, sessionId: null, note: null,
+  });
+  if (s.sessionId) await releaseSearch(s.sessionId);
 }
 
 export function clearContentSearch(tabId: string) {
-  void stopContentSearch(tabId, true).then(() => updateDbTab(tabId, { search: null }));
+  void stopContentSearch(tabId, true);
 }
 
-export function showMoreHits(tabId: string) {
+export function changeHitPage(tabId: string, page: number) {
   const s = get(dbTabs)[tabId]?.search;
-  if (!s) return;
-  patchSearch(tabId, s.generation, { shown: s.shown + 200 });
+  if (s && page >= 0 && page * 200 < s.hits.length) patchSearch(tabId, s.generation, { page });
 }

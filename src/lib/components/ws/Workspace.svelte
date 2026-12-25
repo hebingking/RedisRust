@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, onDestroy, tick } from 'svelte';
+  import { version as appVersion } from '../../../../src-tauri/tauri.conf.json';
   import { get } from 'svelte/store';
   import {
     tabs,
@@ -434,7 +435,7 @@
       <span class="st-item">启动时不会自动连接 · 在左侧选择连接或新建连接</span>
     {/if}
     <span class="spacer"></span>
-    <span class="st-item muted">RedisRust 0.3.0</span>
+    <span class="st-item muted">RedisRust {appVersion}</span>
   </footer>
 </div>
 
@@ -485,7 +486,7 @@
         <input value={$prefs.delimiter} maxlength="3" on:change={(e) => { const v = (e.currentTarget as HTMLInputElement).value; savePrefs({ delimiter: v }); prefs.update((p) => ({ ...p, delimiter: v })); }} />
       </label>
       <div class="about">
-        <b>RedisRust 0.3.0</b> · 基于 redis-manager（MIT）自主改造，产品标识、密钥存储与本地存储均与原应用隔离。
+        <b>RedisRust {appVersion}</b> · 基于 redis-manager（MIT）自主改造，产品标识、密钥存储与本地存储均与原应用隔离。
       </div>
       <div class="form-foot">
         <button class="btn" on:click={() => (shortcutsOpen = true)}>查看快捷键</button>
@@ -523,7 +524,7 @@
       </div>
       <div class="modal-body">
         {#key managerId}
-          <ConnectionManager variant="modal" initialId={managerId} onConnected={onConnected} onClose={() => { managerOpen = false; managerId = null; }} />
+          <ConnectionManager variant="modal" initialId={managerId ?? 'new'} onConnected={onConnected} onClose={() => { managerOpen = false; managerId = null; }} />
         {/key}
       </div>
     </div>

@@ -1,12 +1,18 @@
-//! 详情内三模式内容搜索的后端：Rust 负责连接绑定、候选分批、字节预算、取消与游标；
-//! 纯匹配逻辑由前端 TypeScript matcher 在 Web Worker 中执行。
+//! Rust 逐批预取、匹配、仅向界面发送命中和进度。
 //! 六种容器：hash / list / set / zset / stream / array。
 
 use super::scope::{b64_decode, display_bytes, friendly_redis_error, Scope};
 use crate::redis_client::{RedisConnection, RedisState};
+use crate::search::{
+    build_row_tester,
+    worker::{regex_hits, Worker},
+    SearchMode, SearchRow as ContentRow, ValueMatcher,
+};
 use redis::Value;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -16,9 +22,10 @@ use tokio::sync::Mutex;
 /// 单个候选记录的展示文本上限，超过时不完整检查并显式计入 `unchecked`。
 const MAX_ROW_BYTES: usize = 512 * 1024;
 const INITIAL_BATCH: usize = 2000;
-const MIN_BATCH: usize = 100;
+const MIN_BATCH: usize = 4;
 const MAX_BATCH: usize = 2000;
-/// 单次 IPC 软预算（按上一批实际大小自适应收缩批次）。
+/// 读取候选数据和向界面发送命中使用不同预算。
+const READ_BUDGET: usize = 2 * 1024 * 1024;
 const IPC_SOFT_BUDGET: usize = 768 * 1024;
 
 #[derive(Deserialize, Clone, Debug)]
@@ -39,31 +46,14 @@ pub struct ContentRequest {
     pub min_id: Option<String>,
     #[serde(default)]
     pub max_id: Option<String>,
+    #[serde(default)]
+    pub ascending: bool,
     /// 前端 matcher 计算出的服务端预筛 glob（text 模式使用；缺省按查询生成）。
     #[serde(default)]
     pub glob_pattern: Option<String>,
     /// 正则可证明安全的前缀（不含 i/m 标志且以 ^ 开头）。
     #[serde(default)]
     pub scan_prefix: Option<String>,
-}
-
-#[derive(Serialize, Clone, Debug, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct ContentRow {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub index: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub field: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub value: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub member: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub score: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub fields: Option<Vec<[String; 2]>>,
 }
 
 impl ContentRow {
@@ -73,7 +63,10 @@ impl ContentRow {
             + self.member.as_ref().map_or(0, |s| s.len())
             + self.score.as_ref().map_or(0, |s| s.len())
             + self.id.as_ref().map_or(0, |s| s.len())
-            + self.fields.as_ref().map_or(0, |fs| fs.iter().map(|p| p[0].len() + p[1].len()).sum())
+            + self
+                .fields
+                .as_ref()
+                .map_or(0, |fs| fs.iter().map(|p| p.0.len() + p.1.len()).sum())
     }
 }
 
@@ -89,6 +82,8 @@ pub struct ContentBatch {
     pub server_prefilter: bool,
     /// 超大单行未完整检查的数量（显式提示，不静默截断判未命中）。
     pub unchecked: u64,
+    pub bytes: usize,
+    pub hit_bytes: usize,
 }
 
 struct SessionState {
@@ -97,16 +92,33 @@ struct SessionState {
     scan_start: i64,
     array_end: i64,
     array_ready: bool,
-    /// 下一批 XREVRANGE 的结束边界（已按上一批最后一条 ID 排他递减）。
-    stream_end: Option<String>,
-    /// 上一批最后读到的 ID，用于去掉分页边界重复项。
+    /// 已读的最后一条 ID。下一页以该 ID 为排他边界。
     stream_last_id: Option<String>,
     done: bool,
     seen: HashSet<Vec<u8>>,
+    seen_bytes: usize,
     batch: usize,
 }
 
+impl SessionState {
+    fn remember(&mut self, key: &[u8]) -> Result<bool, String> {
+        if self.seen.contains(key) {
+            return Ok(false);
+        }
+        self.seen_bytes += key.len() + 64;
+        if self.seen_bytes > 32 * 1024 * 1024 {
+            return Err("去重超过 32 MiB 预算，已停止。请缩小查询范围".into());
+        }
+        self.seen.insert(key.to_vec());
+        Ok(true)
+    }
+}
+
 struct Session {
+    matcher: ValueMatcher,
+    flow: Mutex<Flow>,
+    stop: tokio::sync::Notify,
+    exe: Option<PathBuf>,
     req: ContentRequest,
     conn: RedisConnection,
     key: Vec<u8>,
@@ -116,30 +128,29 @@ struct Session {
 
 #[derive(Default)]
 pub struct ContentSearchState {
+    exe: Option<PathBuf>,
     sessions: StdMutex<HashMap<String, Arc<Session>>>,
     seq: std::sync::atomic::AtomicU64,
 }
 
-fn val_string_list(v: &Value) -> Vec<Vec<u8>> {
-    match v {
-        Value::Array(items) => items
-            .iter()
-            .map(|x| match x {
-                Value::BulkString(b) => b.clone(),
-                Value::SimpleString(s) => s.as_bytes().to_vec(),
-                Value::Int(i) => i.to_string().into_bytes(),
-                _ => Vec::new(),
-            })
-            .collect(),
-        _ => Vec::new(),
+impl ContentSearchState {
+    pub fn new(exe: Option<PathBuf>) -> Self {
+        Self {
+            exe,
+            ..Self::default()
+        }
     }
 }
 
-fn parse_entries(v: Value) -> Vec<(String, Vec<[String; 2]>)> {
-    let Value::Array(items) = v else { return Vec::new() };
+fn parse_entries(v: Value) -> Vec<(String, Vec<(String, String)>)> {
+    let Value::Array(items) = v else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
     for item in items {
-        let Value::Array(mut parts) = item else { continue };
+        let Value::Array(mut parts) = item else {
+            continue;
+        };
         if parts.len() < 2 {
             continue;
         }
@@ -155,7 +166,10 @@ fn parse_entries(v: Value) -> Vec<(String, Vec<[String; 2]>)> {
                     continue;
                 }
                 let ms = val_to_display(&id_parts.remove(0));
-                let seq = id_parts.first().map(val_to_display).unwrap_or_else(|| "0".into());
+                let seq = id_parts
+                    .first()
+                    .map(val_to_display)
+                    .unwrap_or_else(|| "0".into());
                 format!("{}-{}", ms, seq)
             }
             other => val_to_display(&other),
@@ -167,7 +181,7 @@ fn parse_entries(v: Value) -> Vec<(String, Vec<[String; 2]>)> {
         if let Value::Array(fv) = fields_v {
             let mut it = fv.into_iter();
             while let (Some(f), Some(val)) = (it.next(), it.next()) {
-                fields.push([val_to_display(&f), val_to_display(&val)]);
+                fields.push((val_to_display(&f), val_to_display(&val)));
             }
         }
         out.push((id, fields));
@@ -187,7 +201,9 @@ fn val_to_display(v: &Value) -> String {
 }
 
 fn parse_indexed(v: &Value) -> Vec<(i64, String)> {
-    let Value::Array(items) = v else { return Vec::new() };
+    let Value::Array(items) = v else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
     for item in items {
         let Value::Array(pair) = item else { continue };
@@ -210,7 +226,13 @@ fn parse_indexed(v: &Value) -> Vec<(i64, String)> {
     out
 }
 
-async fn hscan(conn: &RedisConnection, key: &[u8], cursor: u64, pattern: &str, count: usize) -> Result<(u64, Vec<Vec<u8>>), String> {
+async fn hscan(
+    conn: &RedisConnection,
+    key: &[u8],
+    cursor: u64,
+    pattern: &str,
+    count: usize,
+) -> Result<(u64, Vec<Vec<u8>>), String> {
     let r: (String, Vec<Vec<u8>>) = conn
         .query(
             redis::cmd("HSCAN")
@@ -226,7 +248,13 @@ async fn hscan(conn: &RedisConnection, key: &[u8], cursor: u64, pattern: &str, c
     Ok((r.0.parse().unwrap_or(0), r.1))
 }
 
-async fn sscan(conn: &RedisConnection, key: &[u8], cursor: u64, pattern: &str, count: usize) -> Result<(u64, Vec<Vec<u8>>), String> {
+async fn sscan(
+    conn: &RedisConnection,
+    key: &[u8],
+    cursor: u64,
+    pattern: &str,
+    count: usize,
+) -> Result<(u64, Vec<Vec<u8>>), String> {
     let r: (String, Vec<Vec<u8>>) = conn
         .query(
             redis::cmd("SSCAN")
@@ -242,7 +270,13 @@ async fn sscan(conn: &RedisConnection, key: &[u8], cursor: u64, pattern: &str, c
     Ok((r.0.parse().unwrap_or(0), r.1))
 }
 
-async fn zscan(conn: &RedisConnection, key: &[u8], cursor: u64, pattern: &str, count: usize) -> Result<(u64, Vec<Vec<u8>>), String> {
+async fn zscan(
+    conn: &RedisConnection,
+    key: &[u8],
+    cursor: u64,
+    pattern: &str,
+    count: usize,
+) -> Result<(u64, Vec<Vec<u8>>), String> {
     let r: (String, Vec<Vec<u8>>) = conn
         .query(
             redis::cmd("ZSCAN")
@@ -259,7 +293,9 @@ async fn zscan(conn: &RedisConnection, key: &[u8], cursor: u64, pattern: &str, c
 }
 
 fn text_glob(req: &ContentRequest) -> String {
-    req.glob_pattern.clone().unwrap_or_else(|| format!("*{}*", req.query))
+    req.glob_pattern
+        .clone()
+        .unwrap_or_else(|| format!("*{}*", req.query))
 }
 
 fn candidate_glob(req: &ContentRequest) -> String {
@@ -284,7 +320,9 @@ async fn next_batch(session: &Session, seq: u64) -> Result<ContentBatch, String>
             rows: Vec::new(),
             scanned: 0,
             exhausted: true,
-            server_prefilter: session.req.mode == "text",
+            server_prefilter: prefiltered(&session.req),
+            bytes: 0,
+            hit_bytes: 0,
             unchecked: 0,
         });
     }
@@ -296,11 +334,15 @@ async fn next_batch(session: &Session, seq: u64) -> Result<ContentBatch, String>
     let mut scanned = 0u64;
     let mut unchecked = 0u64;
     let mut rows: Vec<ContentRow> = Vec::new();
-    let mut exhausted = false;
+    let exhausted: bool;
 
     match req.kind.as_str() {
         "hash" => {
-            let pattern = if text { text_glob(req) } else { "*".to_string() };
+            let pattern = if text {
+                text_glob(req)
+            } else {
+                "*".to_string()
+            };
             let (next, raw) = hscan(conn, key, st.cursor, &pattern, batch).await?;
             st.cursor = next;
             exhausted = next == 0;
@@ -309,7 +351,7 @@ async fn next_batch(session: &Session, seq: u64) -> Result<ContentBatch, String>
                 if pair.len() < 2 {
                     continue;
                 }
-                if !st.seen.insert(pair[0].clone()) {
+                if !st.remember(&pair[0])? {
                     continue;
                 }
                 scanned += 1;
@@ -331,11 +373,14 @@ async fn next_batch(session: &Session, seq: u64) -> Result<ContentBatch, String>
             st.cursor = next;
             exhausted = next == 0;
             for member in raw {
-                if !st.seen.insert(member.clone()) {
+                if !st.remember(&member)? {
                     continue;
                 }
                 scanned += 1;
-                let row = ContentRow { member: Some(display_bytes(&member)), ..Default::default() };
+                let row = ContentRow {
+                    member: Some(display_bytes(&member)),
+                    ..Default::default()
+                };
                 if row.approx_bytes() > MAX_ROW_BYTES {
                     unchecked += 1;
                     continue;
@@ -353,13 +398,17 @@ async fn next_batch(session: &Session, seq: u64) -> Result<ContentBatch, String>
                 if pair.is_empty() {
                     continue;
                 }
-                if !st.seen.insert(pair[0].clone()) {
+                if !st.remember(&pair[0])? {
                     continue;
                 }
                 scanned += 1;
                 let row = ContentRow {
                     member: Some(display_bytes(&pair[0])),
-                    score: Some(pair.get(1).map(|s| String::from_utf8_lossy(s).into_owned()).unwrap_or_default()),
+                    score: Some(
+                        pair.get(1)
+                            .map(|s| String::from_utf8_lossy(s).into_owned())
+                            .unwrap_or_default(),
+                    ),
                     ..Default::default()
                 };
                 if row.approx_bytes() > MAX_ROW_BYTES {
@@ -383,7 +432,11 @@ async fn next_batch(session: &Session, seq: u64) -> Result<ContentBatch, String>
                 let n = raw.len();
                 for (i, v) in raw.into_iter().enumerate() {
                     scanned += 1;
-                    let row = ContentRow { index: Some(start + i as i64), value: Some(display_bytes(&v)), ..Default::default() };
+                    let row = ContentRow {
+                        index: Some(start + i as i64),
+                        value: Some(display_bytes(&v)),
+                        ..Default::default()
+                    };
                     if row.approx_bytes() > MAX_ROW_BYTES {
                         unchecked += 1;
                         continue;
@@ -398,55 +451,31 @@ async fn next_batch(session: &Session, seq: u64) -> Result<ContentBatch, String>
             }
         }
         "stream" => {
-            let end = req.max_id.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| "+".to_string());
-            let end = st.stream_end.clone().unwrap_or(end);
-            let min = req.min_id.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| "-".to_string());
-            let v: Value = conn
-                .query(redis::cmd("XREVRANGE").arg(key).arg(&end).arg(&min).arg("COUNT").arg(batch))
-                .await
-                .map_err(|e| friendly_redis_error(&e))?;
-            let entries = parse_entries(v);
-            if entries.is_empty() {
-                st.done = true;
-                exhausted = true;
-            } else {
-                let raw_count = entries.len();
-                let mut last_id: Option<String> = None;
-                for (id, fields) in entries {
-                    // 分页边界重复项只计一次
-                    if st.stream_last_id.as_deref() == Some(id.as_str()) {
-                        continue;
-                    }
-                    scanned += 1;
-                    let row = ContentRow { id: Some(id.clone()), fields: Some(fields), ..Default::default() };
-                    if row.approx_bytes() > MAX_ROW_BYTES {
-                        unchecked += 1;
-                    } else {
-                        rows.push(row);
-                    }
-                    last_id = Some(id);
-                }
-                if last_id.is_some() {
-                    st.stream_last_id = last_id.clone();
-                }
-                // 下一批使用排他上界（比最后一条 ID 小一点）
-                if let Some(last) = st.stream_last_id.clone() {
-                    match prev_stream_id(&last) {
-                        Some(prev) => {
-                            st.stream_end = Some(prev);
-                            if raw_count < batch {
-                                st.done = true;
-                                exhausted = true;
-                            }
-                        }
-                        None => {
-                            st.done = true;
-                            exhausted = true;
-                        }
-                    }
-                } else if raw_count < batch {
-                    st.done = true;
-                    exhausted = true;
+            let entries = stream_rows(
+                conn,
+                key,
+                req.min_id.as_deref(),
+                req.max_id.as_deref(),
+                st.stream_last_id.as_deref(),
+                req.ascending,
+                batch,
+            )
+            .await?;
+            exhausted = entries.len() < batch;
+            st.done = exhausted;
+            for (id, fields) in entries {
+                scanned += 1;
+                // 超大条目也必须推进游标。
+                st.stream_last_id = Some(id.clone());
+                let row = ContentRow {
+                    id: Some(id),
+                    fields: Some(fields),
+                    ..Default::default()
+                };
+                if row.approx_bytes() > MAX_ROW_BYTES {
+                    unchecked += 1;
+                } else {
+                    rows.push(row);
                 }
             }
         }
@@ -520,7 +549,11 @@ async fn next_batch(session: &Session, seq: u64) -> Result<ContentBatch, String>
                     for (idx, val) in items {
                         last_idx = last_idx.max(idx);
                         scanned += 1;
-                        let row = ContentRow { index: Some(idx), value: Some(val), ..Default::default() };
+                        let row = ContentRow {
+                            index: Some(idx),
+                            value: Some(val),
+                            ..Default::default()
+                        };
                         if row.approx_bytes() > MAX_ROW_BYTES {
                             unchecked += 1;
                             continue;
@@ -538,12 +571,12 @@ async fn next_batch(session: &Session, seq: u64) -> Result<ContentBatch, String>
         other => return Err(format!("不支持的内容容器类型：{}", other)),
     }
 
-    // 按实际编码大小自适应下一批大小，让单次 IPC 尽量控制在 1 MiB 内
+    // 按已读行大小估计下批条数。SCAN 的 COUNT 是提示，不能视为硬上限。
     let bytes: usize = rows.iter().map(|r| r.approx_bytes()).sum();
-    if bytes > IPC_SOFT_BUDGET && st.batch > MIN_BATCH {
-        st.batch = (st.batch / 2).max(MIN_BATCH);
-    } else if bytes < IPC_SOFT_BUDGET / 6 && st.batch < MAX_BATCH && !exhausted {
-        st.batch = (st.batch * 2).min(MAX_BATCH);
+    if !exhausted {
+        let estimate = bytes.saturating_add((unchecked as usize).saturating_mul(MAX_ROW_BYTES));
+        let target = READ_BUDGET * (scanned as usize).max(1) / estimate.max(1);
+        st.batch = target.clamp(MIN_BATCH, MAX_BATCH.min(st.batch * 2));
     }
 
     Ok(ContentBatch {
@@ -551,7 +584,9 @@ async fn next_batch(session: &Session, seq: u64) -> Result<ContentBatch, String>
         rows,
         scanned,
         exhausted,
-        server_prefilter: text,
+        server_prefilter: prefiltered(req),
+        bytes,
+        hit_bytes: 0,
         unchecked,
     })
 }
@@ -569,15 +604,32 @@ pub async fn start_content_search(
     if !matches!(req.mode.as_str(), "text" | "regex" | "json") {
         return Err("未知搜索模式".to_string());
     }
-    if !matches!(req.kind.as_str(), "hash" | "list" | "set" | "zset" | "stream" | "array") {
+    if !matches!(
+        req.kind.as_str(),
+        "hash" | "list" | "set" | "zset" | "stream" | "array"
+    ) {
         return Err("该类型不支持内容搜索".to_string());
     }
-    let scope = Scope { connection_id: req.connection_id.clone(), connection_epoch: req.connection_epoch.clone(), db: req.db };
+    if req.kind == "stream" {
+        checked_range(req.min_id.as_deref(), req.max_id.as_deref())?;
+    }
+    let matcher = ValueMatcher::build(SearchMode::parse(&req.mode).ok_or("未知搜索模式")?, query);
+    if let Some(error) = matcher.error() {
+        return Err(error.to_string());
+    }
+    let scope = Scope {
+        connection_id: req.connection_id.clone(),
+        connection_epoch: req.connection_epoch.clone(),
+        db: req.db,
+    };
     let ctx = scope.resolve(&state).await?;
     let key = b64_decode(&req.key_b64)?;
 
     // 新提交先让同一标签页的旧代次失效并停止取批
-    let mut map = sessions.sessions.lock().map_err(|_| "搜索状态锁异常".to_string())?;
+    let mut map = sessions
+        .sessions
+        .lock()
+        .map_err(|_| "搜索状态锁异常".to_string())?;
     let stale: Vec<String> = map
         .iter()
         .filter(|(_, s)| s.req.tab_id == req.tab_id && s.req.generation < req.generation)
@@ -586,11 +638,21 @@ pub async fn start_content_search(
     for k in stale {
         if let Some(s) = map.remove(&k) {
             s.cancelled.store(true, Ordering::SeqCst);
+            s.stop.notify_one();
         }
     }
     let mut req2 = req.clone();
     req2.query = query.to_string();
+    // Only use a provable literal prefix. Never narrow a hash regex to field names.
+    req2.scan_prefix = matcher
+        .scan_prefix()
+        .filter(|p| p.is_ascii() && !p.contains(['*', '?', '[', ']', '\\']));
+    req2.glob_pattern = Some(matcher.glob_pattern().to_string());
     let session = Arc::new(Session {
+        exe: sessions.exe.clone(),
+        stop: tokio::sync::Notify::new(),
+        flow: Mutex::new(Flow::default()),
+        matcher,
         req: req2,
         conn: ctx.conn.clone(),
         key,
@@ -601,16 +663,283 @@ pub async fn start_content_search(
             scan_start: 0,
             array_end: 0,
             array_ready: false,
-            stream_end: None,
             stream_last_id: None,
             done: false,
             seen: HashSet::new(),
-            batch: INITIAL_BATCH,
+            seen_bytes: 0,
+            batch: if req.kind == "stream" {
+                250
+            } else {
+                INITIAL_BATCH
+            },
         }),
     });
-    let id = format!("cs-{}-{}", std::process::id(), sessions.seq.fetch_add(1, Ordering::SeqCst) + 1);
+    let id = format!(
+        "cs-{}-{}",
+        std::process::id(),
+        sessions.seq.fetch_add(1, Ordering::SeqCst) + 1
+    );
     map.insert(id.clone(), session);
     Ok(id)
+}
+
+async fn read_page(session: &Session) -> Result<ContentBatch, String> {
+    tokio::time::timeout(Duration::from_secs(30), next_batch(session, 0))
+        .await
+        .map_err(|_| "读取候选记录超时".to_string())?
+}
+
+// The next cursor depends on the last entry in the previous reply. Keep at most
+// one read ahead while matching and handing the previous page to the webview.
+#[derive(Default)]
+struct Flow {
+    next: Option<tokio::task::JoinHandle<Result<ContentBatch, String>>>,
+    worker: Option<Worker>,
+    pending: VecDeque<ContentRow>,
+    exhausted: bool,
+    last_seq: u64,
+}
+
+impl Drop for Flow {
+    fn drop(&mut self) {
+        if let Some(read) = self.next.take() {
+            read.abort();
+        }
+    }
+}
+
+fn prefiltered(req: &ContentRequest) -> bool {
+    match req.kind.as_str() {
+        "hash" => req.mode == "text",
+        "set" | "zset" | "array" => {
+            req.mode == "text" || (req.mode == "regex" && req.scan_prefix.is_some())
+        }
+        _ => false,
+    }
+}
+
+fn stream_id(id: &str) -> Result<(u64, u64), String> {
+    let (ms, seq) = id.split_once('-').ok_or("Stream ID 格式应为 毫秒-序号")?;
+    Ok((
+        ms.parse().map_err(|_| "无效的 Stream 时间")?,
+        seq.parse().map_err(|_| "无效的 Stream 序号")?,
+    ))
+}
+
+fn checked_range(min: Option<&str>, max: Option<&str>) -> Result<(), String> {
+    let first = min
+        .filter(|v| !v.is_empty() && *v != "-")
+        .map(stream_id)
+        .transpose()?;
+    let last = max
+        .filter(|v| !v.is_empty() && *v != "+")
+        .map(stream_id)
+        .transpose()?;
+    if matches!((first, last), (Some(a), Some(b)) if a > b) {
+        return Err("起始范围不能晚于结束范围".into());
+    }
+    Ok(())
+}
+
+// Redis 5 也支持包含两端的范围。用完整的 u64 序号计算相邻 ID，避免浮点舍入和分页重复。
+fn adjacent_id(id: &str, ascending: bool) -> Result<Option<String>, String> {
+    let (ms, seq) = stream_id(id)?;
+    let value = (u128::from(ms) << 64) | u128::from(seq);
+    let next = if ascending {
+        value.checked_add(1)
+    } else {
+        value.checked_sub(1)
+    };
+    Ok(next.map(|v| format!("{}-{}", v >> 64, v as u64)))
+}
+
+async fn stream_rows(
+    conn: &RedisConnection,
+    key: &[u8],
+    min: Option<&str>,
+    max: Option<&str>,
+    after: Option<&str>,
+    ascending: bool,
+    count: usize,
+) -> Result<Vec<(String, Vec<(String, String)>)>, String> {
+    let min = min.filter(|s| !s.is_empty()).unwrap_or("-");
+    let max = max.filter(|s| !s.is_empty()).unwrap_or("+");
+    let (cmd, first, last) = if ascending {
+        ("XRANGE", min, max)
+    } else {
+        ("XREVRANGE", max, min)
+    };
+    let cursor = if let Some(id) = after {
+        // 不允许游标把读取范围扩大到选定区间之外。
+        checked_range(Some(min), Some(id))?;
+        checked_range(Some(id), Some(max))?;
+        if id == last {
+            return Ok(Vec::new());
+        }
+        let Some(next) = adjacent_id(id, ascending)? else {
+            return Ok(Vec::new());
+        };
+        next
+    } else {
+        first.to_owned()
+    };
+    let value: Value = conn
+        .query(
+            redis::cmd(cmd)
+                .arg(key)
+                .arg(cursor)
+                .arg(last)
+                .arg("COUNT")
+                .arg(count),
+        )
+        .await
+        .map_err(|e| friendly_redis_error(&e))?;
+    Ok(parse_entries(value))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamRangePage {
+    entries: Vec<super::streams::StreamEntry>,
+    has_more: bool,
+    next_limit: usize,
+}
+
+/// 无关键词时，一次请求只读一页。翻页由界面传回边界 ID，不创建搜索会话或预取正文。
+#[tauri::command]
+pub async fn stream_range_page(
+    state: State<'_, RedisState>,
+    scope: Scope,
+    key_b64: String,
+    min_id: Option<String>,
+    max_id: Option<String>,
+    after_id: Option<String>,
+    ascending: bool,
+    limit: usize,
+) -> Result<StreamRangePage, String> {
+    let (min, max) = (min_id.as_deref(), max_id.as_deref());
+    checked_range(min, max)?;
+    let key = b64_decode(&key_b64)?;
+    let ctx = scope.resolve(&state).await?;
+    let count = limit.clamp(1, 200);
+    let rows = tokio::time::timeout(
+        Duration::from_secs(30),
+        stream_rows(
+            &ctx.conn,
+            &key,
+            min,
+            max,
+            after_id.as_deref(),
+            ascending,
+            count,
+        ),
+    )
+    .await
+    .map_err(|_| "读取 Stream 消息超时".to_string())??;
+    let raw_count = rows.len();
+    let mut bytes = 0;
+    let mut entries = Vec::new();
+    for (id, fields) in rows {
+        let size = id.len()
+            + 64
+            + fields
+                .iter()
+                .map(|(k, v)| k.len() + v.len() + 8)
+                .sum::<usize>();
+        // 至少交付一条完整消息，未交付的记录由下一次按实际末行 ID 重新读取。
+        if bytes > 0 && bytes + size > IPC_SOFT_BUDGET {
+            break;
+        }
+        bytes += size;
+        entries.push(super::streams::StreamEntry { id, fields });
+    }
+    let edge = if ascending { max } else { min };
+    let has_more = entries.len() < raw_count
+        || (raw_count == count && entries.last().is_some_and(|e| Some(e.id.as_str()) != edge));
+    let next_limit = if entries.is_empty() {
+        200
+    } else {
+        (IPC_SOFT_BUDGET * entries.len() / bytes).clamp(1, 200)
+    };
+    Ok(StreamRangePage {
+        entries,
+        has_more,
+        next_limit,
+    })
+}
+
+impl Flow {
+    async fn read(
+        &mut self,
+        session: &Arc<Session>,
+        seq: u64,
+        limit: usize,
+    ) -> Result<ContentBatch, String> {
+        if seq != self.last_seq + 1 {
+            return Err("搜索批次已失效".into());
+        }
+        self.last_seq = seq;
+        let req = &session.req;
+        let mut result = ContentBatch {
+            seq,
+            rows: vec![],
+            scanned: 0,
+            exhausted: false,
+            unchecked: 0,
+            server_prefilter: prefiltered(req),
+            bytes: 0,
+            hit_bytes: 0,
+        };
+        if self.pending.is_empty() && !self.exhausted {
+            let mut page = match self.next.take() {
+                Some(job) => job.await.map_err(|e| e.to_string())??,
+                None => read_page(session).await?,
+            };
+            self.exhausted = page.exhausted;
+            result.scanned = page.scanned;
+            result.bytes = page.bytes;
+            result.unchecked = page.unchecked;
+            if !self.exhausted && !session.cancelled.load(Ordering::Relaxed) {
+                let source = session.clone();
+                self.next = Some(tokio::spawn(async move { read_page(&source).await }));
+            }
+            if req.mode == "regex" && !page.rows.is_empty() {
+                let exe = session.exe.as_deref().ok_or("无法定位正则匹配程序")?;
+                let ids =
+                    regex_hits(&mut self.worker, exe, &req.kind, &req.query, &page.rows).await?;
+                let mut ids = ids.into_iter().peekable();
+                for (i, row) in page.rows.into_iter().enumerate() {
+                    if ids.peek() == Some(&i) {
+                        ids.next();
+                        self.pending.push_back(row);
+                    }
+                }
+            } else if !page.rows.is_empty() {
+                let job = session.clone();
+                self.pending = tokio::task::spawn_blocking(move || {
+                    let tester = build_row_tester(&job.req.kind, &job.matcher);
+                    page.rows
+                        .drain(..)
+                        .take_while(|_| !job.cancelled.load(Ordering::Relaxed))
+                        .filter(|row| tester.matches(row))
+                        .collect()
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        // Bound IPC separately from Redis batches. Pausing at N hits never drops
+        // the tail of a page or re-counts a page on resume.
+        while result.rows.len() < limit && result.hit_bytes < IPC_SOFT_BUDGET {
+            let Some(row) = self.pending.pop_front() else {
+                break;
+            };
+            result.hit_bytes += row.approx_bytes() + 128;
+            result.rows.push(row);
+        }
+        result.exhausted = self.exhausted && self.pending.is_empty();
+        Ok(result)
+    }
 }
 
 #[tauri::command]
@@ -618,37 +947,56 @@ pub async fn read_content_batch(
     sessions: State<'_, ContentSearchState>,
     session_id: String,
     seq: u64,
+    limit: Option<usize>,
 ) -> Result<ContentBatch, String> {
     let session = {
-        let map = sessions.sessions.lock().map_err(|_| "搜索状态锁异常".to_string())?;
-        map.get(&session_id).cloned().ok_or_else(|| "内容搜索会话已停止或失效".to_string())?
+        let map = sessions
+            .sessions
+            .lock()
+            .map_err(|_| "搜索状态锁异常".to_string())?;
+        map.get(&session_id)
+            .cloned()
+            .ok_or_else(|| "内容搜索会话已停止或失效".to_string())?
     };
-    let fut = next_batch(&session, seq);
-    match tokio::time::timeout(Duration::from_secs(30), fut).await {
-        Ok(r) => r,
-        Err(_) => Err("读取候选记录超时".to_string()),
+    let mut flow = session
+        .flow
+        .try_lock()
+        .map_err(|_| "上一批还在读取中".to_string())?;
+    tokio::select! {
+        res = flow.read(&session, seq, limit.unwrap_or(200).clamp(1,200)) => res,
+        _ = session.stop.notified() => Err("内容搜索已停止".into()),
     }
 }
 
 #[tauri::command]
-pub async fn stop_content_search(sessions: State<'_, ContentSearchState>, session_id: String) -> Result<(), String> {
-    let mut map = sessions.sessions.lock().map_err(|_| "搜索状态锁异常".to_string())?;
+pub async fn stop_content_search(
+    sessions: State<'_, ContentSearchState>,
+    session_id: String,
+) -> Result<(), String> {
+    let mut map = sessions
+        .sessions
+        .lock()
+        .map_err(|_| "搜索状态锁异常".to_string())?;
     if let Some(s) = map.remove(&session_id) {
         s.cancelled.store(true, Ordering::SeqCst);
+        s.stop.notify_one();
     }
     Ok(())
 }
 
-pub fn prev_stream_id(id: &str) -> Option<String> {
-    let (ms, seq) = match id.split_once('-') {
-        Some((m, s)) => (m.parse::<u64>().ok()?, s.parse::<u64>().ok()?),
-        None => (id.parse::<u64>().ok()?, 0),
-    };
-    if seq > 0 {
-        Some(format!("{}-{}", ms, seq - 1))
-    } else if ms > 0 {
-        Some(format!("{}-{}", ms - 1, u64::MAX))
-    } else {
-        None
+#[cfg(test)]
+mod range_tests {
+    use super::*;
+
+    #[test]
+    fn stream_cursor_carries_across_milliseconds() {
+        let last = "41-18446744073709551615";
+        assert_eq!(adjacent_id(last, true).unwrap().as_deref(), Some("42-0"));
+        assert_eq!(adjacent_id("42-0", false).unwrap().as_deref(), Some(last));
+        assert_eq!(adjacent_id("0-0", false).unwrap(), None);
+        assert_eq!(
+            adjacent_id("18446744073709551615-18446744073709551615", true).unwrap(),
+            None
+        );
     }
 }

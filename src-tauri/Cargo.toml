@@ -1,6 +1,6 @@
 [package]
 name = "redisrust"
-version = "0.3.0"
+version = "0.4.0"
 description = "RedisRust - 基于 redis-manager (MIT) 的桌面 Redis 客户端"
 authors = ["you"]
 edition = "2021"
@@ -34,6 +34,8 @@ rustls-pemfile = "2"
 sha2 = "0.10"
 # 内存分析完整明细的本地临时索引（嵌入式 KV，纯 Rust）。
 redb = "2"
+memchr = "2"
+regress = "0.12"
 # Native (not webview) confirmation before a saved secret is moved to another server.
 tauri-plugin-dialog = "2"
 

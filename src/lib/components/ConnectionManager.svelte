@@ -21,6 +21,7 @@
   import { notifySuccess, notifyError, errorText } from '$lib/stores/toast';
   import { CONN_COLORS, connColor, colorVar, hostLabel } from '$lib/connColors';
   import type { ConnColor, SavedConnection } from '$lib/types';
+  import { joinEndpoints, parseRedisAddress, validPort, type Endpoint } from '$lib/redisAddress';
   import Icons from './Icons.svelte';
   import ConfirmDialog from './ConfirmDialog.svelte';
 
@@ -46,7 +47,8 @@
 
   // form — general
   let name = '';
-  let url = '';
+  let nodes: Endpoint[] = [{ host: '127.0.0.1', port: '6379' }];
+  $: url = joinEndpoints(nodes);
   let username = '';
   /** Newly typed password; empty = keep whatever is stored. */
   let password = '';
@@ -97,11 +99,11 @@
   /** Connect this one after the user agreed to discard the current edits. */
   let pendingConnect: SavedConnection | null = null;
   let nameInput: HTMLInputElement;
-  let hostInput: HTMLInputElement;
+
 
   const snapshot = () =>
     JSON.stringify({
-      name: name.trim(), url: url.trim(), username, password, pwCleared, color,
+      name: name.trim(), nodes, username, password, pwCleared, color,
       connType, masterName: masterName.trim(),
       tlsEnabled, tlsSkipVerify, caFile: caFile.trim(), certFile: certFile.trim(), keyFile: keyFile.trim(),
       sshEnabled, sshHost: sshHost.trim(), sshPort: String(sshPort).trim(), sshUser: sshUser.trim(), sshAuth,
@@ -112,7 +114,7 @@
   // Every form field, listed so that `$:` statements calling snapshot() / formConn()
   // re-run on each edit (Svelte only tracks variables named in the statement itself).
   $: formState = [
-    name, url, username, password, pwCleared, color, connType, masterName,
+    name, nodes, username, password, pwCleared, color, connType, masterName,
     tlsEnabled, tlsSkipVerify, caFile, certFile, keyFile,
     sshEnabled, sshHost, sshPort, sshUser, sshAuth, sshKeyPath, sshSecret, sshSecretCleared,
     db, readOnly, sentinelUser, sentinelPw, sentinelPwCleared,
@@ -180,7 +182,7 @@
   } as Record<Section, boolean>;
   // Which sections hold an invalid field (shown in red after a first attempt).
   $: invalid = (attempted ? {
-    general: isSentinel && !masterName.trim(),
+    general: (isSentinel && !masterName.trim()) || nodes.some(n => !n.host.trim() || !validPort(n.port)),
     tls: tlsEnabled && !!certFile.trim() !== !!keyFile.trim(),
     ssh: sshEnabled && (!sshHost.trim() || !sshUser.trim() || (sshAuth === 'key' && !sshKeyPath.trim())),
     advanced: !dbValid,
@@ -220,7 +222,12 @@
     section = 'general';
     const c = id === 'new' ? null : getSaved(id);
     name = c?.name ?? '';
-    url = c?.url ?? (id === 'new' ? '127.0.0.1:6379' : '');
+    try {
+      nodes = parseRedisAddress(c?.url || '127.0.0.1:6379').nodes;
+    } catch {
+      nodes = [{ host: '', port: '6379' }];
+      formError = '请重新填写主机地址';
+    }
     username = c?.username ?? '';
     password = '';
     pwCleared = false;
@@ -230,7 +237,7 @@
     sentinelUser = c?.sentinel?.username ?? '';
     sentinelPw = '';
     sentinelPwCleared = false;
-    tlsEnabled = !!c?.tls?.enabled || /^rediss:\/\//.test(c?.url ?? '');
+    tlsEnabled = !!c?.tls?.enabled || /^rediss:\/\//i.test(c?.url?.trim() ?? '');
     tlsSkipVerify = !!c?.tls?.skipVerify;
     caFile = c?.tls?.caFile ?? '';
     certFile = c?.tls?.certFile ?? '';
@@ -253,7 +260,7 @@
 
   /** Close, asking first when the form has unsaved edits. */
   export function requestClose() {
-    if (dirty && url.trim()) pendingSelect = CLOSE;
+    if (dirty) pendingSelect = CLOSE;
     else onClose();
   }
 
@@ -265,24 +272,32 @@
     else load(id);
   }
 
-  /** Accepts pasted URIs like redis[s]://user:pass@host:6379/2 and splits them into fields. */
-  function normalizeHost() {
-    const m = url.trim().match(/^(rediss?):\/\/(?:([^:@/]*)(?::([^@/]*))?@)?([^/?#]+)(?:\/(\d+))?\/?$/);
-    if (m) {
-      if (m[1] === 'rediss') tlsEnabled = true;
-      if (m[2]) username = decodeURIComponent(m[2]);
-      if (m[3]) {
-        password = decodeURIComponent(m[3]);
+  function normalizeHost(index: number): boolean {
+    const node = nodes[index];
+    if (!node?.host.trim()) return false;
+    try {
+      const parsed = parseRedisAddress(node.host, node.port);
+      if (parsed.tls) tlsEnabled = true;
+      if (parsed.username !== undefined) username = parsed.username;
+      if (parsed.password !== undefined) {
+        password = parsed.password;
         pwCleared = false;
       }
-      if (m[5]) db = m[5];
-      url = m[4];
+      if (parsed.db !== undefined) db = parsed.db;
+      nodes = [...nodes.slice(0, index), ...parsed.nodes, ...nodes.slice(index + 1)];
+      return true;
+    } catch (error) {
+      formError = errorText(error);
+      return false;
     }
-    url = url
-      .split(/[,\s]+/)
-      .map((s) => s.trim())
-      .filter(Boolean)
-      .join(',');
+  }
+
+  function pasteHost(event: ClipboardEvent, index: number) {
+    const text = event.clipboardData?.getData('text/plain').trim();
+    if (!text || !/[:,]/.test(text)) return;
+    event.preventDefault();
+    nodes[index].host = text;
+    normalizeHost(index);
   }
 
   function setReadOnly(on: boolean) {
@@ -295,6 +310,7 @@
     const id = selectedId === 'new' ? '' : selectedId;
     const prev = id ? getSaved(id) : undefined;
     // Computed here, not from `$:` values, so the result is never one edit behind.
+    const url = joinEndpoints(nodes);
     const hs = url.split(',').map((s) => s.trim()).filter(Boolean);
     const n = Number(String(db).trim() || '0');
     const dbOk = Number.isInteger(n) && n >= 0 && n <= 9999;
@@ -335,7 +351,6 @@
 
   /** Validates the form; jumps to the section with the first problem. */
   function validate(): boolean {
-    normalizeHost();
     formError = '';
     attempted = true;
     const fail = (s: Section, msg: string) => {
@@ -343,20 +358,18 @@
       formError = msg;
       return false;
     };
-    if (!url.trim()) {
-      section = 'general';
-      formError = isSentinel ? 'Enter at least one sentinel address' : 'Host is required';
-      tick().then(() => hostInput?.focus());
-      return false;
+    for (let i = nodes.length - 1; i >= 0; i--) {
+      if (!normalizeHost(i)) return fail('general', formError || '请填写主机地址');
     }
+    if (nodes.some(n => !validPort(n.port))) return fail('general', '端口须为 1 到 65535 的整数');
     if (isSentinel && !masterName.trim()) return fail('general', 'Sentinel master name is required');
     if (tlsEnabled && !!certFile.trim() !== !!keyFile.trim())
       return fail('tls', 'Mutual TLS needs both a client certificate and a private key');
     if (sshEnabled && (!sshHost.trim() || !sshUser.trim())) return fail('ssh', 'SSH host and user are required');
     if (sshEnabled && sshAuth === 'key' && !sshKeyPath.trim()) return fail('ssh', 'Choose the SSH private key file');
-    if (sshEnabled && !isSentinel && hosts.length > 1)
+    if (sshEnabled && !isSentinel && nodes.length > 1)
       return fail('ssh', 'An SSH tunnel reaches a single node: Redis Cluster over SSH is not supported');
-    if (!dbValid) return fail('advanced', 'Database index must be a whole number between 0 and 9999');
+    if (!/^\d+$/.test(String(db).trim() || '0') || Number(db) > 9999) return fail('advanced', 'Database index must be a whole number between 0 and 9999');
     return true;
   }
 
@@ -667,34 +680,28 @@
         </div>
 
         <div class="field">
-          <label class="field-label" for="cm-host">
-            {isSentinel ? 'Sentinel nodes' : 'Host'}
-            <span class="mode-hint">
-              {#if isSentinel}
-                Master resolved via {hosts.length || 0} sentinel{hosts.length === 1 ? '' : 's'}
-              {:else if hosts.length > 1}
-                Cluster · {hosts.length} seed nodes
-              {:else}
-                Standalone (cluster auto-detected)
+          {#each nodes as node, i}
+            <div class="endpoint-row">
+              <div class="field">
+                <label class="field-label" for={i ? 'cm-host-' + i : 'cm-host'}>{isSentinel ? 'Sentinel Host' : 'Host'} · 主机地址</label>
+                <input id={i ? 'cm-host-' + i : 'cm-host'} class="input input-mono" bind:value={node.host}
+                  on:paste={(e) => pasteHost(e, i)} on:blur={() => normalizeHost(i)}
+                  placeholder="127.0.0.1" autocomplete="off" spellcheck="false" />
+              </div>
+              <div class="field">
+                <label class="field-label" for={i ? 'cm-port-' + i : 'cm-port'}>Port · 端口</label>
+                <input id={i ? 'cm-port-' + i : 'cm-port'} class="input input-mono" bind:value={node.port}
+                  inputmode="numeric" placeholder="6379" aria-invalid={attempted && !validPort(node.port)} />
+              </div>
+              {#if nodes.length > 1}
+                <button class="btn" aria-label="移除节点" on:click={() => nodes = nodes.filter((_, j) => j !== i)}>移除</button>
               {/if}
-            </span>
-          </label>
-          <input
-            id="cm-host"
-            class="input input-mono"
-            bind:this={hostInput}
-            bind:value={url}
-            on:blur={normalizeHost}
-            placeholder={isSentinel ? '10.0.0.1:26379, 10.0.0.2:26379' : '127.0.0.1:6379  or  node1:7000,node2:7001'}
-            spellcheck="false"
-          />
-          <span class="field-hint">
-            {#if isSentinel}
-              Comma-separated; the first sentinel that knows the master wins.
-            {:else}
-              Separate several nodes with commas. A <code>redis[s]://user:pass@host:port/db</code> URI is split automatically.
-            {/if}
-          </span>
+            </div>
+          {/each}
+          <div class="endpoint-hint">
+            <span class="field-hint">无需填写协议。可粘贴 Redis URI 或多个节点，启用 TLS 后自动使用加密连接。</span>
+            <button class="link-btn" on:click={() => nodes = [...nodes, { host: '', port: isSentinel ? '26379' : '6379' }]}>+ 添加节点</button>
+          </div>
         </div>
 
         {#if isSentinel}
@@ -1175,8 +1182,12 @@
     flex-direction: column;
     gap: 14px;
   }
+  .endpoint-row { display: grid; grid-template-columns: minmax(0,1fr) 120px auto; gap: 12px; align-items: end; }
+  .endpoint-row:has(> :last-child:nth-child(2)) { grid-template-columns: minmax(0,1fr) 120px; }
+  .endpoint-row .field { min-width: 0; }
+  .endpoint-hint { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .endpoint-hint button { white-space: nowrap; }
   .row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-  .mode-hint { margin-left: auto; font-weight: 400; color: var(--text-muted); font-size: 11px; }
   .opt { font-weight: 400; color: var(--text-faint); }
   .keychain { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; color: var(--success); font-size: 10.5px; }
   .field-hint code, .notice code {
